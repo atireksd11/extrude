@@ -182,3 +182,104 @@ def read_uart_gates(data, path):
 
     return (gates(r"\bConfigures?\s+(USART\d+)\b", comments)
             or gates(r"\b(USART\d+)\b", (c for c in comments if "ESP32" in c[0])))
+
+
+VENDORED_DIRS = {"ASF", "CMSIS", "thirdparty", "third_party", "vendor", "vendors", "external"}
+_DIRECTIVE = re.compile(r"^\s*#\s*(\w+)\b(.*)")
+_INCLUDE = re.compile(r'^\s*#\s*include\s*(?:"([^"]+)"|<([^>]+)>)')
+_DEFINE = re.compile(r"\s*([A-Za-z_]\w*)(?:\([^)]*\))?")
+_MACRO_USE = re.compile(r"\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*\b")
+_GUARD = re.compile(r"\A\s*#\s*ifndef\s+(\w+)[^\n]*\n\s*#\s*define\s+\1\b")
+_DECLARING_MREG = re.compile(r"\bconst\s+[A-Za-z_]\w*\s+n\s*=\s*r\s*;")
+
+
+def read_compile_surface(data, path):
+    """Read declaration, include and use evidence without preprocessing C."""
+    code, _ = _source_tokens(data)
+    raw_lines = data.decode("utf-8-sig", errors="replace").splitlines()
+    lines = code.splitlines()
+    result = dict(
+        defines=[], includes=[], system_includes=[], used_macros=[],
+        enum_members=[], typedef_names=[], mreg_defines=[], mreg_declaring=False,
+        is_vendored=bool(set(path.split("/")[:-1]) & VENDORED_DIRS),
+    )
+    is_def = path.endswith(".def")
+    depth = 0
+    guard = int(bool(_GUARD.match(code)))
+    guard_alternative = False
+    values = []
+    directive_lines = set()
+    index = 0
+    while index < len(lines):
+        start = index
+        index += 1
+        line = lines[start]
+        directive = _DIRECTIVE.match(line)
+        if directive is None:
+            continue
+        logical = line
+        while logical.rstrip().endswith("\\") and index < len(lines):
+            logical = logical.rstrip()[:-1] + " " + lines[index]
+            index += 1
+        directive_lines.update(range(start, index))
+        op, tail = _DIRECTIVE.match(logical).groups()
+        if op == "define" and (definition := _DEFINE.match(tail)):
+            name = definition[1]
+            result["defines"].append(name)
+            value = tail[definition.end():]
+            if is_def and name == "__MREG__":
+                result["mreg_declaring"] = bool(_DECLARING_MREG.search(value))
+            first_line = _DIRECTIVE.match(line)[2]
+            values.append((start + 1, first_line[definition.end():]))
+            values.extend((number + 1, lines[number]) for number in range(start + 1, index))
+        if is_def:
+            continue
+        if op in {"else", "elif"} and depth == 1 and guard:
+            # The alternate branch of a guard is itself conditional.
+            guard_alternative = True
+        if op in {"if", "ifdef", "ifndef"}:
+            depth += 1
+        elif op == "endif":
+            depth = max(0, depth - 1)
+            if depth == 0:
+                guard = 0
+                guard_alternative = False
+        elif op == "include" and (include := _INCLUDE.match(raw_lines[start])):
+            quoted, system = include.groups()
+            result["includes" if quoted else "system_includes"].append(
+                (quoted or system, start + 1, depth > guard or guard_alternative)
+            )
+
+    if is_def:
+        if result["mreg_declaring"]:
+            invocations = "\n".join(line if index not in directive_lines else ""
+                                     for index, line in enumerate(lines))
+            result["mreg_defines"] = re.findall(
+                r"\b__MREG__\s*\(\s*([A-Za-z_]\w*)\s*,", invocations
+            )
+        return result
+
+    body = "\n".join(line if index not in directive_lines else ""
+                     for index, line in enumerate(lines))
+    for enum in re.finditer(r"\benum\b(?:\s+\w+)?\s*\{([^{}]*)\}", body):
+        members = re.split(r",(?![^()]*\))", enum[1])
+        result["enum_members"].extend(
+            match[1] for member in members if (match := re.match(r"\s*([A-Za-z_]\w*)", member))
+        )
+    result["typedef_names"] = re.findall(
+        r"\btypedef\b(?:[^;{}]|\{[^{}]*\})+?\b([A-Za-z_]\w*)\s*;", body
+    )
+    static_names = set(re.findall(
+        r"\bstatic\b[^;{}=]*?\b([A-Z][A-Z0-9_]*)\s*(?:\[[^]]*\])?\s*(?==|;)", body
+    ))
+    if path.endswith(".c"):
+        values.extend(
+            (number, line) for number, line in enumerate(body.splitlines(), 1)
+            if not re.match(r"\s*(?:typedef|enum|struct|union)\b", line)
+        )
+    for number, line in values:
+        result["used_macros"].extend(
+            (match[0], number) for match in _MACRO_USE.finditer(line)
+            if match[0] not in static_names and not re.search(r"(?:\.|->)\s*$", line[:match.start()])
+        )
+    return result
