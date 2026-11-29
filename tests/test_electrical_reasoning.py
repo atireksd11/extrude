@@ -1585,3 +1585,84 @@ def test_analyze_dedupes_only_matching_roots(roots, source_paths):
     findings, _ = analyze(dict.fromkeys(reversed(roots), schematic))
     assert [row["rule_id"] for row in findings] == ["electrical.capacitor"] * len(source_paths)
     assert [[path for path, _ in row["sources"]] for row in findings] == source_paths
+
+
+@pytest.mark.parametrize(
+    "extra,expected_omissions,expected_notes",
+    [
+        ({"fab/hand-solder.csv": b"Designator\nR2\n"}, 0,
+         ["assembly exclusions consulted: fab/hand-solder.csv (1 refs, 1 suppressed)"]),
+        ({"fab/dnp.csv": b"Ref\nR2\n"}, 0,
+         ["assembly exclusions consulted: fab/dnp.csv (1 refs, 1 suppressed)"]),
+        ({}, 1, []),
+        ({"other/hand-solder.csv": b"Ref\nR2\n"}, 1, []),
+        ({"fab/designators.csv": b"Ref\nR2\n"}, 1, []),
+        ({"fab/positions.csv": b"Ref\nR2\n"}, 1, []),
+        ({"fab/cpl-jlc.csv": b"Ref\nR2\n"}, 1, []),
+        ({"fab/dnp.csv": b'Ref\n"R2\n'}, 1,
+         ["exclusion list fab/dnp.csv unreadable or has no reference column — consulted for nothing"]),
+        ({"fab/dnp.csv": b"Part\nR2\n"}, 1,
+         ["exclusion list fab/dnp.csv unreadable or has no reference column — consulted for nothing"]),
+        ({"fab/dnp.csv": b"Ref\nR2\nR99\n"}, 1,
+         ["exclusion list fab/dnp.csv scope ambiguous"]),
+        ({"fab/hand_solder-v2.tsv": b"Value\tReferences\n10k\tR2\n"}, 0,
+         ["assembly exclusions consulted: fab/hand_solder-v2.tsv (1 refs, 1 suppressed)"]),
+        ({"fab/Hand-Solder.CSV": b"Ref\nR2\n"}, 0,
+         ["assembly exclusions consulted: fab/Hand-Solder.CSV (1 refs, 1 suppressed)"]),
+        ({"fab/hand-solder.csv": b"Ref\nR2\n", "fab/dnp.csv": b"Ref\nR2\n"}, 0,
+         ["assembly exclusions consulted: fab/dnp.csv (1 refs, 1 suppressed), "
+          "fab/hand-solder.csv (1 refs, 0 suppressed)"]),
+    ],
+)
+def test_assembly_bom_exclusions(extra, expected_omissions, expected_notes):
+    files = {
+        "board.kicad_sch": design([
+            resistor("R1", "10k", (0, 0), (1, 0)),
+            resistor("R2", "10k", (2, 0), (3, 0)),
+        ]),
+        "fab/bom.csv": b"Designator\nR1\n",
+        **extra,
+    }
+    findings, coverage = analyze(files)
+    assert [f["summary"] for f in findings if f["rule_id"] == "electrical.assembly"] == [
+        "R2: is omitted from fab/bom.csv reference column Designator. "
+        "Add its fitted part or explicitly mark the assembly exclusion."
+    ] * expected_omissions
+    assert [detail for path, family, detail in coverage
+            if path == "fab/bom.csv" and family == "assembly"] == expected_notes
+
+
+def test_collect_reads_only_matching_exclusions_beside_a_bom(monkeypatch):
+    from extrude import electrical_reasoning as e, github_history
+
+    files = {
+        "board.kicad_sch": design([
+            resistor("R1", "10k", (0, 0), (1, 0)),
+            resistor("R2", "10k", (2, 0), (3, 0)),
+        ]),
+        "fab/bom.csv": b"Ref\nR1\n",
+        "fab/dnp.csv": b"Ref\nR2\n",
+        "fab/hand-solder.csv": None,
+        "fab/designators.csv": b"Ref\nR2\n",
+        "fab/positions.csv": b"Ref\nR2\n",
+        "fab/cpl-jlc.csv": b"Ref\nR2\n",
+        "other/dnp.csv": b"Ref\nR2\n",
+    }
+    reads = []
+    monkeypatch.setattr(github_history, "inventory", lambda *args, **kwargs: {
+        "files": [{"path": path, "type": "blob"} for path in files],
+        "next_offset": None,
+    })
+
+    def blob(repo, sha, path, **kwargs):
+        reads.append(path)
+        return files[path]
+
+    monkeypatch.setattr(github_history, "regular_blob", blob)
+    findings, coverage = e.collect("owner/repo", "a" * 40)
+    assert reads == ["board.kicad_sch", "fab/bom.csv", "fab/dnp.csv", "fab/hand-solder.csv"]
+    assert not findings
+    assert [entry["detail"] for entry in coverage if entry["path"] == "fab/bom.csv"] == [
+        "exclusion list fab/hand-solder.csv unreadable or has no reference column — consulted for nothing",
+        "assembly exclusions consulted: fab/dnp.csv (1 refs, 1 suppressed)",
+    ]

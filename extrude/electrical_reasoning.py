@@ -273,6 +273,64 @@ def _firmware_crosscheck(files, graph, footprints, board_path, emit):
     return issues
 
 
+_BOM_FILE = re.compile(r"(?i)bom[^/]*\.(csv|tsv)$")
+_EXCLUSION_FILE = re.compile(r"(?i)(?:hand-solder|hand_solder|dnp)[^/]*\.(csv|tsv)")
+
+
+def _reference_column_refs(data, path):
+    """Read the assembly reference column, or return None if absent."""
+    rows = list(csv.DictReader(
+        io.StringIO(data.decode("utf-8-sig", errors="replace")),
+        delimiter="\t" if path.lower().endswith(".tsv") else ",",
+        strict=True,
+    ))
+    if not rows:
+        return None
+    col = next(
+        (
+            k for k in rows[0]
+            if k and k.lower() in {"designator", "reference", "references", "ref", "refs"}
+        ),
+        None,
+    )
+    if col is None:
+        return None
+    refs = set(re.findall(
+        r"\b[A-Z]+\d+\b", " ".join(row.get(col, "") or "" for row in rows)
+    ))
+    return refs, col
+
+
+def _exclusion_refs(files, bom_path, assembly_refs):
+    directory = posixpath.dirname(bom_path)
+    excluded_refs = {}
+    consulted = {}
+    coverage_notes = []
+    for path in sorted(files):
+        if (
+            posixpath.dirname(path) != directory
+            or not _EXCLUSION_FILE.fullmatch(posixpath.basename(path))
+        ):
+            continue
+        try:
+            parsed = _reference_column_refs(files[path], path)
+        except csv.Error:
+            parsed = None
+        if parsed is None:
+            coverage_notes.append(
+                f"exclusion list {path} unreadable or has no reference column — consulted for nothing"
+            )
+            continue
+        refs, _ = parsed
+        if not refs or len(refs & assembly_refs) / len(refs) < 0.8:
+            coverage_notes.append(f"exclusion list {path} scope ambiguous")
+            continue
+        consulted[path] = len(refs)
+        for ref in refs:
+            excluded_refs.setdefault(ref, path)
+    return excluded_refs, consulted, coverage_notes
+
+
 def _analyze_design(
     files, paths=None, inventory_complete=True, instance_paths=None, root_schematics=()
 ):
@@ -1074,37 +1132,16 @@ def _analyze_design(
              loads, [(p.path, f"{p.reference} pin {p.number} {p.name}") for p in terminals])
     # BOM absence is only asserted for a recognized, explicit reference column.
     for path, data in files.items():
-        if not re.search(r"(?i)bom[^/]*\.(csv|tsv)$", path):
+        if not _BOM_FILE.search(path):
             continue
         try:
-            rows = list(
-                csv.DictReader(
-                    io.StringIO(data.decode("utf-8-sig", errors="replace")),
-                    delimiter="\t" if path.endswith(".tsv") else ",",
-                )
-            )
+            parsed = _reference_column_refs(data, path)
         except csv.Error as exc:
             coverage.append(_not_checked(path, "assembly", exc))
             continue
-        if not rows:
+        if parsed is None:
             continue
-        col = next(
-            (
-                k
-                for k in rows[0]
-                if k
-                and k.lower()
-                in {"designator", "reference", "references", "ref", "refs"}
-            ),
-            None,
-        )
-        if not col:
-            continue
-        refs = set(
-            re.findall(
-                r"\b[A-Z]+\d+\b", " ".join(row.get(col, "") or "" for row in rows)
-            )
-        )
+        refs, col = parsed
         assembly_refs = {
             p.reference for p in g.parts if not p.reference.startswith("#")
         }
@@ -1119,6 +1156,9 @@ def _analyze_design(
                 emit("assembly", Part(ref, "", "", "", path, {}, True, True),
                      "is listed in the scoped BOM but has no footprint on the paired board — the listed component cannot be assembled. Reconcile the BOM and PCB.",
                      other=[(board_path, "footprint inventory: reference absent")])
+        excluded_refs, consulted, notes = _exclusion_refs(files, path, assembly_refs)
+        coverage.extend((path, "assembly", note) for note in notes)
+        suppressed = {source: set() for source in consulted}
         for part in g.parts:
             if (
                 not part.reference.startswith("#")
@@ -1126,12 +1166,21 @@ def _analyze_design(
                 and part.fitted
                 and part.reference not in refs
             ):
+                if part.reference in excluded_refs:
+                    suppressed[excluded_refs[part.reference]].add(part.reference)
+                    continue
                 emit(
                     "assembly",
                     part,
                     f"is omitted from {path} reference column {col}. Add its fitted part or explicitly mark the assembly exclusion.",
                     other=[(path, col)],
                 )
+        if consulted:
+            details = ", ".join(
+                f"{source} ({count} refs, {len(suppressed[source])} suppressed)"
+                for source, count in consulted.items()
+            )
+            coverage.append((path, "assembly", f"assembly exclusions consulted: {details}"))
     # The inventory contains files, so infer library directories from their parents.
     model_files = {
         path: data
@@ -1589,7 +1638,7 @@ def analyze(files, paths=None):
             inputs = {
                 p: d
                 for p, d in inputs.items()
-                if not re.search(r"(?i)bom[^/]*\.(csv|tsv)$", p)
+                if not _BOM_FILE.search(p)
             }
             coverage.append(
                 (
@@ -1649,21 +1698,29 @@ def collect(repo, sha):
     if inventory["next_offset"] is not None:
         raise ValueError("Not checked: electrical inventory exceeds 10,000 files.")
     paths = {r["path"] for r in inventory["files"] if r["type"] == "blob"}
+    bom_dirs = {posixpath.dirname(p) for p in paths if _BOM_FILE.search(p)}
+    exclusions = {
+        p for p in paths
+        if posixpath.dirname(p) in bom_dirs and _EXCLUSION_FILE.fullmatch(posixpath.basename(p))
+    }
     candidates = sorted(
         p
         for p in paths
         if p.endswith(
             (".kicad_sch", ".kicad_pcb", ".kicad_mod", ".ino", ".c", ".cpp", ".h")
         )
-        or re.search(r"(?i)bom[^/]*\.(csv|tsv)$", p)
+        or _BOM_FILE.search(p)
     )
     if len(candidates) > 256:
         raise ValueError("Not checked: electrical input exceeds 256 files.")
     files = {}
     skipped = []
     total = 0
-    for path in candidates:
+    # Read the original inputs first so optional lists cannot displace them.
+    for index, path in enumerate(candidates + sorted(exclusions.difference(candidates))):
         try:
+            if index >= 256:
+                raise ValueError("electrical input exceeds 256 files")
             limit = 32 * 1024 * 1024 if path.endswith(".kicad_pcb") else 8 * 1024 * 1024
             data = git.regular_blob(repo, sha, path, max_bytes=limit)
             if data is None:
@@ -1672,7 +1729,10 @@ def collect(repo, sha):
                 raise ValueError("electrical inputs exceed 64 MiB")
         except (ValueError, git.GitHubError, OSError) as exc:
             # BlobUnavailable is a ValueError. A bad blob must not erase peers.
-            skipped.append(_not_checked(path, "input", exc))
+            if path in exclusions:
+                files[path] = b""
+            else:
+                skipped.append(_not_checked(path, "input", exc))
             continue
         total += len(data)
         files[path] = data
