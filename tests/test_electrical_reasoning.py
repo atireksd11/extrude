@@ -1741,3 +1741,51 @@ int first = CHIP_REG_MODE + CHIP_REG_STATE + CHIP_REG_READY;
     findings, _ = analyze(files)
     summary, = [f["summary"] for f in findings if f["rule_id"] == "electrical.firmware"]
     assert "CHIP_REG_MISSING" in summary
+
+
+@pytest.mark.parametrize("pad_net,zones,warning,coverage_fragment", [
+    ("GND", "", "No copper zones", "0 zone forms"),
+    ("Net-(J1-GND)", "", "No copper zones", "no ground net on this board matches"),
+    ("GND", '(zone (net "3V3") (layer "F.Cu"))', "No copper zone is tied to GND", "1 on F.Cu (0 on GND)"),
+    ("3V3", '(zone (net "3V3") (layer "F.Cu"))', None, "no ground net on this board matches"),
+    ("GND", '(zone (net "gnd_r") (layer "B.Cu"))', "No copper zone is tied to GND", "1 on B.Cu (0 on GND)"),
+    ("GND", '(zone (net "GND") (layer "F.Cu") (keepout))', "No copper zones", "1 zone forms"),
+    ("GND", '(zone (net "GND") (layer "B.SilkS"))', "No copper zones", "1 zone forms"),
+    ("GND", '(zone (layer "F.Cu"))', "No copper zone is tied to GND", "1 on F.Cu (0 on GND)"),
+    ("GND", '(zone (net 1 "GND") (layer "F.Cu"))', "No copper zones", "1 skipped as unparseable"),
+    *[("3V3", f'(zone (net "{net}") (layer "F.Cu"))', None, "1 on F.Cu (1 on GND)")
+      for net in ("GND", "GNDR", "gnd", "/hier/GND")],
+])
+def test_ground_plane_warning_and_coverage(pad_net, zones, warning, coverage_fragment):
+    files = {
+        "board.kicad_sch": design([resistor("R1", "1k", (0, 0), (20, 0))]),
+        "board.kicad_pcb": (
+            f'(kicad_pcb (version 20260206) (footprint "Test:R" (at 1 2) (layer "F.Cu") '
+            f'(property "Reference" "R1") (pad "1" smd rect (net "{pad_net}"))) {zones})'
+        ).encode(),
+    }
+    findings, coverage = analyze(files)
+    warnings = [row for row in findings if row["rule_id"] == "electrical.ground_plane"]
+    assert len(warnings) == bool(warning)
+    if warning:
+        finding, = warnings
+        assert finding["severity"] == "warning"
+        assert finding["summary"].startswith(warning)
+        assert "board.kicad_pcb" in finding["summary"]
+        assert {source[0] for source in finding["sources"]} == {"board.kicad_pcb"}
+        if "tied to GND" in warning:
+            assert any(net in finding["summary"] for net in ("3V3", "gnd_r", "(no net)"))
+    detail, = [detail for _, family, detail in coverage if family == "ground_plane"]
+    assert coverage_fragment in detail
+
+
+@pytest.mark.parametrize("board,detail", [(None, "no paired PCB"), (b"invalid", "could not be parsed")])
+def test_ground_plane_unavailable_without_a_parsed_paired_board(board, detail):
+    files = {"board.kicad_sch": design([resistor("R1", "1k", (0, 0), (20, 0))])}
+    if board is not None:
+        files["board.kicad_pcb"] = board
+    findings, coverage = analyze(files)
+    assert not any(row["rule_id"] == "electrical.ground_plane" for row in findings)
+    row, = [row for row in coverage if row[1] == "ground_plane"]
+    assert row[2].startswith("Not checked:")
+    assert detail in row[2]

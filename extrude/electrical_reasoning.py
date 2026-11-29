@@ -10,7 +10,7 @@ import io
 import json
 import posixpath
 import re
-from extrude.electrical_graph import _is_dnp_value, build
+from extrude.electrical_graph import Part, _is_dnp_value, build
 from extrude.workspace_checks import evidence
 
 FAMILIES = (
@@ -33,7 +33,11 @@ FAMILIES = (
     "models",
     "undriven",
     "firmware",
+    "ground_plane",
 )
+
+
+_GROUND_NAME = re.compile(r"(?i)(GND[A-Z]*|AGND|DGND|VSS)")
 
 
 REVISION_SUFFIX_RE = re.compile(
@@ -331,6 +335,53 @@ def _exclusion_refs(files, bom_path, assembly_refs):
     return excluded_refs, consulted, coverage_notes
 
 
+def _ground_plane(board, path, emit):
+    def ground_net(net):
+        return bool(net and _GROUND_NAME.fullmatch(net.rsplit("/", 1)[-1]))
+
+    copper = [zone for zone in board.zones
+              if not zone.keepout and any(layer.endswith(".Cu") for layer in zone.layers)]
+    ground_count = sum(ground_net(zone.net) for zone in copper)
+    has_ground_net = any(ground_net(zone.net) for zone in board.zones) or any(
+        ground_net(net)
+        for footprint in board.footprints
+        for nets in footprint.pads.values()
+        for net in nets
+    )
+    layers = sorted({layer for zone in copper for layer in zone.layers if layer.endswith(".Cu")})
+    basename = posixpath.basename(path)
+    consequence = (
+        "A ground pour can provide a low-impedance return path and shielding. "
+        "Route a GND pour or justify the trace-only ground."
+    )
+    message = None
+    if not copper:
+        message = (
+            f"No copper zones on {basename}: this board has no copper pour at all — no ground plane. "
+            f"0 copper zones across {len(board.footprints)} footprints. {consequence}"
+        )
+    elif not ground_count and has_ground_net:
+        nets = sorted({zone.net or "(no net)" for zone in copper})
+        names = ", ".join(nets[:5])
+        if len(nets) > 5:
+            names += f" and {len(nets) - 5} more"
+        message = (
+            f"No copper zone is tied to GND on {basename}: {len(copper)} copper "
+            f"zone(s) on {names}, none on a ground net. {consequence}"
+        )
+    if message:
+        emit("ground_plane", Part("", "", "", "", path, {}, True, True), message,
+             separator="", other=[(path, "board copper zones")])
+    detail = (
+        f"Copper zones: {len(copper)} on {', '.join(layers) or 'no copper layers'} "
+        f"({ground_count} on GND); {len(board.zones) + board.zones_skipped} zone forms, "
+        f"{board.zones_skipped} skipped as unparseable; {len(board.zones)} parsed for {path}"
+    )
+    if not has_ground_net:
+        detail += "; no ground net on this board matches the predicate (has_ground_net=false)"
+    return detail + "."
+
+
 def _analyze_design(
     files, paths=None, inventory_complete=True, instance_paths=None, root_schematics=()
 ):
@@ -382,7 +433,7 @@ def _analyze_design(
 
     def ground(net):
         return any(
-            re.fullmatch(r"(?i)(GND[A-Z]*|AGND|DGND|VSS)", n)
+            _GROUND_NAME.fullmatch(n)
             for n in [*names(net), *(p.name for p in g.nets.get(net, []))]
         )
 
@@ -411,7 +462,9 @@ def _analyze_design(
         from extrude.parse.kicad_pcb import parse_board
 
         try:
-            board_footprints = parse_board(files[board_path]).footprints
+            board = parse_board(files[board_path])
+            board_footprints = board.footprints
+            coverage.append(("", "ground_plane", _ground_plane(board, board_path, emit)))
             board_by_reference = {p.reference: p for p in board_footprints}
             board_references = set(board_by_reference)
             electrical_board_refs = {p.reference for p in board_footprints if p.pads}
@@ -419,6 +472,7 @@ def _analyze_design(
             coverage.append(_not_checked(
                 board_path, "clock", f"PCB footprint inventory could not be parsed: {exc}"
             ))
+            coverage.append(_not_checked("", "ground_plane", f"{board_path} could not be parsed: {exc}"))
     if board_references is not None:
         physical = [p for p in g.parts if not p.reference.startswith("#")
                     and p.properties.get("_on_board", "True") == "True"]
@@ -1489,7 +1543,7 @@ def _analyze_design(
     for path, issue in g.issues:
         coverage.append((path, "graph", issue))
     for family in FAMILIES:
-        if family in {"usb_shield_pcb", "overvoltage", "regulator", "firmware"}:
+        if family in {"usb_shield_pcb", "overvoltage", "regulator", "firmware", "ground_plane"}:
             continue
         if not g.parts and family != "models":
             continue
@@ -1876,6 +1930,10 @@ def analyze(files, paths=None):
     coverage = [row for row in coverage if row[1] != "firmware"]
     detail = " | ".join(firmware)
     coverage.append(("", "firmware", " | ".join(filter(None, (detail, compile_detail)))))
+    ground_plane = list(dict.fromkeys(detail for _, family, detail in coverage if family == "ground_plane"))
+    coverage = [row for row in coverage if row[1] != "ground_plane"]
+    coverage.append(("", "ground_plane", " | ".join(ground_plane)
+                     or "Not checked: no paired PCB with schematic parts."))
     findings = _dedupe_findings(findings)
     return findings, list(dict.fromkeys(coverage))
 
