@@ -1553,6 +1553,193 @@ def _dedupe_findings(findings):
     return survivors
 
 
+STDLIB_HEADERS = frozenset("""
+    assert.h complex.h ctype.h errno.h fenv.h float.h inttypes.h iso646.h
+    limits.h locale.h math.h setjmp.h signal.h stdalign.h stdarg.h stdatomic.h
+    stdbool.h stddef.h stdint.h stdio.h stdlib.h stdnoreturn.h
+    string.h tgmath.h threads.h time.h uchar.h wchar.h wctype.h strings.h
+""".split())
+FRAMEWORK_DIR_PREFIXES = frozenset(
+    "argtable3 driver eth_phy freertos linenoise lwip mbedtls ping rom soc".split()
+)
+FRAMEWORK_HEADERS_EXACT = frozenset("""
+    Arduino.h esphome.h sdkconfig.h mdns.h cJSON.h nvs.h nvs_flash.h
+    cmd_system.h iperf.h tcpip_adapter.h
+""".split())
+FRAMEWORK_HEADERS_PATHS = {"usb/usb_helpers.h", "usb/usb_host.h"}
+
+
+def _framework_header(path):
+    first = path.split("/", 1)[0]
+    basename = posixpath.basename(path)
+    return (("/" in path and first in FRAMEWORK_DIR_PREFIXES) or first.startswith("esp_")
+            or basename.startswith("esp_") or basename in FRAMEWORK_HEADERS_EXACT
+            or path in FRAMEWORK_HEADERS_PATHS)
+
+
+def _macro_family(name):
+    segments = name.split("_")
+    return tuple(segments[:2]) if len(segments) >= 2 else None
+
+
+def _firmware_compile_check(files, paths):
+    from collections import Counter, defaultdict
+    from pathlib import PurePosixPath
+
+    from extrude.parse.workspace_firmware import read_compile_surface, read_uart_gates
+
+    surfaces = {path: read_compile_surface(files[path], path) for path in sorted(files)
+                if path.endswith((".c", ".h"))}
+    if not surfaces:
+        return [], "Compile surface: no C firmware files."
+    project = {p for p, s in surfaces.items() if not s["is_vendored"]
+               and not any(str(parent / "VENDORED.md") in paths for parent in PurePosixPath(p).parents)}
+    names = defaultdict(list)
+    for path in sorted(paths):
+        names[posixpath.basename(path)].append(path)
+
+    def resolve(path, target):
+        nearby = posixpath.normpath(posixpath.join(posixpath.dirname(path), target))
+        if nearby in paths:
+            return nearby
+        if target in paths:
+            return target
+        return next((p for p in names[posixpath.basename(target)] if p.endswith("/" + target)), None)
+
+    definitions = {}
+    counts = Counter()
+    for path, surface in surfaces.items():
+        for kind in ("defines", "enum_members", "typedef_names"):
+            counts[kind] += len(surface[kind])
+            for name in surface[kind]:
+                definitions.setdefault(name, path)
+
+    edges = defaultdict(set)
+    missing = defaultdict(list)
+    include_skip = set()
+    def_files = set()
+    for path, surface in surfaces.items():
+        for target, line, conditional in surface["includes"]:
+            resolved = resolve(path, target)
+            if resolved and resolved.endswith(".def") and resolved in files:
+                def_files.add(resolved)
+            if path not in project:
+                continue
+            if resolved in project:
+                edges[resolved].add(path)
+            is_framework = _framework_header(target)
+            if is_framework:
+                include_skip.add(path)
+            if conditional:
+                counts["conditional"] += 1
+            elif posixpath.basename(target) in STDLIB_HEADERS:
+                counts["stdlib"] += 1
+            elif is_framework:
+                counts["framework"] += 1
+            elif resolved:
+                counts["resolved"] += 1
+            else:
+                missing[target].append((path, line))
+                counts["missing"] += 1
+
+    mreg_status = []
+    for path in sorted(def_files):
+        surface = read_compile_surface(files[path], path)
+        declarations = surface["mreg_defines"]
+        counts["def_defines"] += len(surface["defines"])
+        counts["mreg"] += len(declarations)
+        status = ("declaring" if surface["mreg_declaring"] else
+                  "non-declaring" if "__MREG__" in surface["defines"] else "no __MREG__")
+        mreg_status.append(f"{path}: {status} ({len(declarations)})")
+        for name in surface["defines"] + declarations:
+            definitions.setdefault(name, path)
+
+    findings = []
+
+    def warn(summary, sources):
+        findings.append(dict(
+            rule_id="electrical.firmware", domain="schematic", status="verified",
+            severity="warning", summary=summary, lifecycle="present_at_head", sources=sources,
+        ))
+
+    for target, sites in sorted(missing.items()):
+        direct = {p for p, _ in sites}
+        reached = set(direct)
+        pending = list(direct)
+        while pending:
+            upstream = edges[pending.pop()] - reached
+            reached.update(upstream)
+            pending.extend(upstream)
+        stem = posixpath.basename(target).split(".", 1)[0]
+        namespace = re.match(r"[A-Za-z]+", stem)
+        corroboration = {}
+        if namespace:
+            prefix = namespace[0].upper()
+            for path in sorted(reached - direct):
+                for name, line in surfaces[path]["used_macros"]:
+                    if name not in definitions and re.match(prefix + r"(?:[0-9]+)?_", name):
+                        corroboration.setdefault(name, (path, line))
+        site_text = ", ".join(f"{p}:{line}" for p, line in sites)
+        summary = f'Missing firmware header "{target}", quoted at {site_text}.'
+        if corroboration:
+            summary += " Undefined identifiers in transitively dependent firmware: " + ", ".join(sorted(corroboration)) + "."
+        sources = [(p, f"line {line}: quoted include {target}") for p, line in sites]
+        sources.extend((p, f"line {line}: {name}") for name, (p, line) in sorted(corroboration.items()))
+        warn(summary, sources)
+
+    submodules = re.findall(r"(?m)^\s*path\s*=\s*(.+?)\s*$",
+                           files.get(".gitmodules", b"").decode("utf-8-sig", errors="replace"))
+    skips = []
+    for module in sorted(set(submodules)):
+        module = posixpath.normpath(module.strip('"'))
+        if any(p.startswith(module + "/") for p in paths):
+            continue
+        matches = defaultdict(set)
+        for path in project:
+            for target, line, _ in surfaces[path]["includes"] + surfaces[path]["system_includes"]:
+                candidates = (target, posixpath.join(posixpath.dirname(path), target))
+                if any(posixpath.normpath(p).startswith(module + "/") for p in candidates):
+                    matches["a"].add(f"{path}:{line}")
+                elif target.split("/", 1)[0] == posixpath.basename(module):
+                    matches["b"].add(f"{path}:{line}")
+        for rule, sites in sorted(matches.items()):
+            skips.append(f"Arm B skipped for absent submodule {module}, rule ({rule}), at " + ", ".join(sorted(sites)))
+
+    if not skips:
+        families = {}
+        for name in sorted(definitions, key=lambda name: (len(name), name)):
+            families.setdefault(_macro_family(name), name)
+        checked = set()
+        for path in sorted(project - include_skip):
+            for name, line in surfaces[path]["used_macros"]:
+                if name in checked:
+                    continue
+                checked.add(name)
+                family = _macro_family(name)
+                if name in definitions or family is None or family not in families:
+                    continue
+                peer = families[family]
+                warn(f"Undefined firmware macro {name} at {path}:{line}; defined family member {peer} in {definitions[peer]}.",
+                     [(path, f"line {line}: {name}"), (definitions[peer], f"definition of {peer}")])
+        counts["checked"] = len(checked)
+    detail = (
+        f"Compile surface: {len(surfaces)} C firmware files scanned, quoted includes "
+        f"{counts['resolved']} resolved, {counts['missing']} missing, {counts['conditional']} conditional, "
+        f"{counts['stdlib']} stdlib-skipped, {counts['framework']} framework-skipped; "
+        f"{counts['checked']} macros checked, {counts['enum_members']} enum members, "
+        f"{counts['typedef_names']} typedef names; {len(def_files)} included .def files, "
+        f"{counts['def_defines']} defines and {counts['mreg']} declaring __MREG__ names."
+    )
+    second_firmware = []
+    if (any(read_uart_gates(files[path], path) for path in project)
+            and not any(_framework_header(target)
+                        for path in project
+                        for target, _, _ in surfaces[path]["includes"] + surfaces[path]["system_includes"])
+            and not any(path.endswith(".ino") for path in paths)):
+        second_firmware.append("Second firmware: no ESP32 firmware source identified for the documented link.")
+    return findings, " | ".join([detail, *mreg_status, *skips, *second_firmware])
+
+
 def analyze(files, paths=None):
     """Keep independent boards/variants isolated; traverse each hierarchy once.
 
@@ -1563,11 +1750,13 @@ def analyze(files, paths=None):
     from extrude.kicad_snapshot import relative_dependency
 
     paths = set(paths or files)
-    findings = []
+    findings, compile_detail = _firmware_compile_check(files, paths)
     coverage = []
     sheets = {}
     children = {}
     for path, data in files.items():
+        if path.endswith(".def") or path == ".gitmodules":
+            continue  # Compile context has no separate coverage row.
         # Keep usable ASCII facts, but disclose that damaged text is unverified.
         text = data.decode("utf-8-sig", errors="replace")
         if text.encode("utf-8") != data.removeprefix(b"\xef\xbb\xbf"):
@@ -1686,7 +1875,7 @@ def analyze(files, paths=None):
     firmware = list(dict.fromkeys(detail for _, family, detail in coverage if family == "firmware"))
     coverage = [row for row in coverage if row[1] != "firmware"]
     detail = " | ".join(firmware)
-    coverage.append(("", "firmware", detail or "Not checked: no schematic design available."))
+    coverage.append(("", "firmware", " | ".join(filter(None, (detail, compile_detail)))))
     findings = _dedupe_findings(findings)
     return findings, list(dict.fromkeys(coverage))
 
@@ -1699,6 +1888,7 @@ def collect(repo, sha):
         raise ValueError("Not checked: electrical inventory exceeds 10,000 files.")
     paths = {r["path"] for r in inventory["files"] if r["type"] == "blob"}
     bom_dirs = {posixpath.dirname(p) for p in paths if _BOM_FILE.search(p)}
+    firmware_context = {p for p in paths if p.endswith(".def") or p == ".gitmodules"}
     exclusions = {
         p for p in paths
         if posixpath.dirname(p) in bom_dirs and _EXCLUSION_FILE.fullmatch(posixpath.basename(p))
@@ -1717,7 +1907,8 @@ def collect(repo, sha):
     skipped = []
     total = 0
     # Read the original inputs first so optional lists cannot displace them.
-    for index, path in enumerate(candidates + sorted(exclusions.difference(candidates))):
+    ordered = candidates + sorted(exclusions.difference(candidates)) + sorted(firmware_context)
+    for index, path in enumerate(ordered):
         try:
             if index >= 256:
                 raise ValueError("electrical input exceeds 256 files")
@@ -1731,7 +1922,7 @@ def collect(repo, sha):
             # BlobUnavailable is a ValueError. A bad blob must not erase peers.
             if path in exclusions:
                 files[path] = b""
-            else:
+            elif path not in firmware_context:
                 skipped.append(_not_checked(path, "input", exc))
             continue
         total += len(data)

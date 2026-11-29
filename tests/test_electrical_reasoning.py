@@ -1666,3 +1666,78 @@ def test_collect_reads_only_matching_exclusions_beside_a_bom(monkeypatch):
         "exclusion list fab/hand-solder.csv unreadable or has no reference column — consulted for nothing",
         "assembly exclusions consulted: fab/dnp.csv (1 refs, 1 suppressed)",
     ]
+
+
+@pytest.mark.parametrize(("include", "declares", "fires"), [
+    (True, True, False), (True, False, True), (False, True, True),
+])
+def test_compile_check_only_uses_declarations_from_quoted_def(include, declares, fires):
+    source = b'#define CHIP_REG_PIN 1\nint main(void) { return CHIP_REG_CTRL + REVID; }'
+    if include:
+        source = b'#include "regs.def"\n' + source
+    body = b"const uint8_t n = r;" if declares else b"int get_##n(void) { return r; }"
+    files = {
+        "fw/main.c": source,
+        "fw/regs.def": b"#define __MREG__(n,r,o,l) " + body
+        + b"\n__MREG__(CHIP_REG_CTRL, 1, 0, 1)\n",
+    }
+    findings, coverage = analyze(files)
+    actual = [f for f in findings if f["rule_id"] == "electrical.firmware"]
+    assert len(actual) == int(fires)
+    assert all("CHIP_REG_CTRL" in f["summary"] for f in actual)
+    assert len([r for r in coverage if r[1] == "firmware"]) == 1
+
+
+def test_compile_check_uses_only_transitive_project_sources_for_missing_namespace():
+    files = {
+        "fw/camera.h": b'#include "helpers/ab123.h"\n',
+        "fw/main.c": b'#include "helpers/ab123.h"\nint a = AB_DIRECT;\n',
+        "fw/camera.c": b'#include "camera.h"\nint a = AB123_SIGNAL; /* AB_COMMENT */\n',
+        "fw/vendor/chip.c": b'#include "missing.h"\n',
+        "marked/other.c": b'#include "missing.h"\n',
+    }
+    findings, _ = analyze(files, set(files) | {"marked/VENDORED.md"})
+    summary, = [f["summary"] for f in findings if f["rule_id"] == "electrical.firmware"]
+    assert all(s in summary for s in ("helpers/ab123.h", "camera.h:1", "main.c:1", "AB123_SIGNAL"))
+    assert "AB_DIRECT" not in summary
+    assert "AB_COMMENT" not in summary
+
+
+@pytest.mark.parametrize(("include", "rule"), [
+    ("deps/platform/sys.h", "a"), ("platform/sys.h", "b"),
+])
+def test_compile_check_absent_submodule_only_skips_arm_b(include, rule):
+    files = {
+        ".gitmodules": b'[submodule "platform"]\n    path = deps/platform\n',
+        "main.c": (f'#include <{include}>\n'
+                   '#include "missing.h"\n'
+                   '#define CHIP_REG_PIN 1\n'
+                   'int main(void) { return CHIP_REG_MASK; }\n').encode(),
+    }
+    findings, coverage = analyze(files)
+    actual = [f["summary"] for f in findings if f["rule_id"] == "electrical.firmware"]
+    assert len(actual) == 1
+    assert "missing.h" in actual[0]
+    assert any(f"deps/platform, rule ({rule}), at main.c:1" in detail
+               for _, family, detail in coverage if family == "firmware")
+
+
+def test_compile_check_distinguishes_fw_headers_and_defines_from_uses():
+    files = {
+        "main.c": b"""#include <driver/uart.h>
+#include "regs.def"
+#include "string.h"
+#if OPTIONAL
+#include "optional.h"
+#endif
+#define CHIP_REG_WRITE CHIP_REG_MISSING
+static int CHIP_REG_STATE;
+int first = CHIP_REG_MODE + CHIP_REG_STATE + CHIP_REG_READY;
+""",
+        "sdk.c": b'#include "driver/uart.h"\nint second = CHIP_REG_EXTERNAL;\n',
+        "vendor/board.h": b"#define CHIP_REG_READY 1\n",
+        "regs.def": b'#define CHIP_REG_MODE 2\n#include "ignored.h"\nCHIP_REG_IGNORED\n',
+    }
+    findings, _ = analyze(files)
+    summary, = [f["summary"] for f in findings if f["rule_id"] == "electrical.firmware"]
+    assert "CHIP_REG_MISSING" in summary

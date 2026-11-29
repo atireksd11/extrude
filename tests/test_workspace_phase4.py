@@ -287,3 +287,50 @@ def test_read_literal_firmware_pin_bindings():
     assert "disagrees" in issues[0] and "COMM comment has no pin define" in issues[1]
     assert read_pin_bindings(b"#define ESP_NET_GPIO 21\n", "wifi.h") == []
     assert read_pin_bindings(b"/*\n#define FAKE_RESET_PIN PIO_PB0\n*/", "wifi.h") == []
+
+
+def test_compile_surface_counts_only_declaring_mreg_invocations():
+    from extrude.parse.workspace_firmware import read_compile_surface
+
+    declaring = b"""#define __MREG__(n,r,o,l) \\
+    const uint8_t n = r;
+__MREG__(CHIP_REG_CTRL, 2, 0, 4)
+__2PART__(CHIP_REG_OTHER)
+#include "irrelevant.h"
+"""
+    nondeclaring = declaring.replace(b"const uint8_t n = r;", b"int get_##n(void) { return r; }")
+    surface = read_compile_surface(declaring, "regs.def")
+    assert surface["defines"] == ["__MREG__"]
+    assert surface["mreg_declaring"]
+    assert surface["mreg_defines"] == ["CHIP_REG_CTRL"]
+    assert not surface["used_macros"]
+    assert not surface["includes"]
+    assert not surface["system_includes"]
+    for source in (nondeclaring, b"__MREG__(CHIP_REG_CTRL, 2, 0, 4)"):
+        result = read_compile_surface(source, "regs.def")
+        assert not result["mreg_declaring"]
+        assert not result["mreg_defines"]
+    definition_only = read_compile_surface(declaring.split(b"\n__MREG__")[0], "regs.def")
+    assert definition_only["mreg_declaring"]
+    assert not definition_only["mreg_defines"]
+    assert not read_compile_surface(declaring, "regs.c")["mreg_defines"]
+
+
+def test_compile_surface_distinguishes_guard_quotes_and_conditional_includes():
+    from extrude.parse.workspace_firmware import read_compile_surface
+
+    surface = read_compile_surface(b"""\xef\xbb\xbf#ifndef GUARD
+#define GUARD
+#include "always.h"
+#if OPTIONAL
+#include "sometimes.h"
+#include <driver/uart.h>
+#endif
+/* #include "comment.h" */
+typedef enum { RADIO_MODE_READY = FN(1, 2), RADIO_MODE_DONE } radio_mode;
+#endif
+""", "src/radio.h")
+    assert surface["includes"] == [("always.h", 3, False), ("sometimes.h", 5, True)]
+    assert surface["system_includes"] == [("driver/uart.h", 6, True)]
+    assert surface["enum_members"] == ["RADIO_MODE_READY", "RADIO_MODE_DONE"]
+    assert surface["typedef_names"] == ["radio_mode"]
