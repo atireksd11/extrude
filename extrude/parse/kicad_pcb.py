@@ -1,4 +1,4 @@
-"""Read the KiCad fields used by the Atlas PCB comparison."""
+"""Read the KiCad fields used by PCB comparison and electrical checks."""
 
 import gc
 import re
@@ -40,9 +40,18 @@ class Footprint:
 
 
 @dataclass(frozen=True)
+class Zone:
+    net: str | None
+    layers: tuple[str, ...]
+    keepout: bool
+
+
+@dataclass(frozen=True)
 class Board:
     version: int
     footprints: tuple[Footprint, ...]
+    zones: tuple[Zone, ...] = ()
+    zones_skipped: int = 0
 
 
 def _rows(node: SExp, name: str):
@@ -143,14 +152,15 @@ def _footprint(node: SExp, nets: dict[int, str]) -> Footprint:
     )
 
 
-def _forms(text: str):
+def _forms(text: str, root="kicad_pcb", *, recover_zone=False):
     """Yield immediate child spans, without building trees for unused geometry."""
-    header = re.match(r"\s*\(\s*kicad_pcb(?=[\s()])", text)
+    header = re.match(rf"\s*\(\s*{root}(?=[\s()])", text)
     if header is None:
         raise BoardParseError("Expected a native KiCad PCB file.")
     depth = 1
     quoted = escaped = False
     start = None
+    pending_zone = None
     for index in range(header.end(), len(text)):
         char = text[index]
         if quoted:
@@ -168,6 +178,9 @@ def _forms(text: str):
                 raise BoardParseError("Unexpected text after the KiCad board.")
         elif char == "(":
             if depth == 1:
+                if pending_zone is not None:
+                    yield pending_zone
+                    pending_zone = None
                 start = index
             depth += 1
         elif char == ")":
@@ -178,8 +191,15 @@ def _forms(text: str):
                 if end - start > MAX_FORM_BYTES or len(text[start:end].encode("utf-8")) > MAX_FORM_BYTES:
                     raise BoardParseError("A PCB form exceeds the 8 MiB limit.")
                 name = re.match(r"\(\s*([^\s()]+)", text[start:end])
-                yield name.group(1) if name else "", start, end
+                form = (name.group(1) if name else "", start, end)
+                if recover_zone and form[0] == "zone":
+                    pending_zone = form
+                else:
+                    yield form
                 start = None
+            elif depth == 0 and pending_zone is not None:
+                yield pending_zone
+                pending_zone = None
         elif char == '"':
             if depth == 1:
                 raise BoardParseError("Could not read the KiCad board syntax: unexpected atom.")
@@ -187,7 +207,41 @@ def _forms(text: str):
         elif depth == 1 and not char.isspace():
             raise BoardParseError("Could not read the KiCad board syntax: unexpected atom.")
     if depth != 0 or quoted:
+        # A missing zone delimiter can consume the board's closing parenthesis.
+        if pending_zone is not None:
+            start = pending_zone[1]
+        if recover_zone and start is not None and re.match(r"\(\s*zone(?=[\s()])", text[start:]):
+            yield from _recover_zone_tail(text, start)
+            return
         raise BoardParseError("Could not read the KiCad board syntax.")
+
+
+def _recover_zone_tail(text: str, start: int):
+    """Recover a following KiCad-indented sibling only if its tail parses."""
+    line_start = text.rfind("\n", 0, start) + 1
+    indent = text[line_start:start]
+    if indent and not indent.strip():
+        siblings = re.finditer(
+            rf"^{re.escape(indent)}(?=\((?:footprint|module|net|version|zone)(?=[\s()]))",
+            text[line_start + len(indent):],
+            re.MULTILINE,
+        )
+        for sibling in siblings:
+            offset = start + sibling.end()
+            tail = "(kicad_pcb " + text[offset:]
+            try:
+                forms = list(_forms(tail))
+            except BoardParseError:
+                continue
+            if len(text[start:offset].encode("utf-8")) > MAX_FORM_BYTES:
+                raise BoardParseError("A PCB form exceeds the 8 MiB limit.")
+            yield "malformed_zone", start, offset
+            for name, a, b in forms:
+                yield name, offset + a - len("(kicad_pcb "), offset + b - len("(kicad_pcb ")
+            return
+    if len(text[start:].encode("utf-8")) > MAX_FORM_BYTES:
+        raise BoardParseError("A PCB form exceeds the 8 MiB limit.")
+    yield "malformed_zone", start, len(text)
 
 
 def _parse_form(text: str) -> SExp:
@@ -201,6 +255,24 @@ def _parse_form(text: str) -> SExp:
                 gc.enable()
 
 
+def _zone(row: SExp, nets: dict[int, str]) -> Zone:
+    net_row = next(_rows(row, "net"), None)
+    net = None
+    if net_row is not None:
+        values = net_row.values
+        if len(values) != 1 or not isinstance(values[0], (int, str)):
+            raise BoardParseError("A zone's net is malformed.")
+        token = values[0]
+        if token != 0:
+            net = (nets.get(token) if isinstance(token, int) else token) or None
+    layers = tuple(dict.fromkeys(
+        _atom(layer)
+        for field in row.children if field.name in {"layer", "layers"}
+        for layer in field.values
+    ))
+    return Zone(net, layers, next(_rows(row, "keepout"), None) is not None)
+
+
 def parse_board(data: bytes) -> Board:
     if len(data) > MAX_BOARD_BYTES:
         raise BoardParseError("Board exceeds the 32 MiB comparison limit.")
@@ -209,7 +281,15 @@ def parse_board(data: bytes) -> Board:
         version = None
         nets = {}
         footprint_spans = []
-        for name, start, end in _forms(text):
+        zone_spans = []
+        zones_skipped = 0
+        for name, start, end in _forms(text, recover_zone=True):
+            if name == "zone":
+                zone_spans.append((start, end))
+                continue
+            if name == "malformed_zone":
+                zones_skipped += 1
+                continue
             if name in {"footprint", "module"}:
                 # Nets can follow footprints: retain offsets, never their trees.
                 footprint_spans.append((start, end))
@@ -237,7 +317,17 @@ def parse_board(data: bytes) -> Board:
             row = _parse_form(text[start:end])
             footprints.append(_footprint(row, nets))
             del row
-        return Board(version[0], tuple(footprints))
+        zones = []
+        for start, end in zone_spans:
+            try:
+                zone_text = text[start:end]
+                # Skip geometry before building an S-expression tree.
+                metadata = [zone_text[a:b] for name, a, b in _forms(zone_text, "zone")
+                            if name in {"net", "layer", "layers", "keepout"}]
+                zones.append(_zone(_parse_form("(zone " + " ".join(metadata) + ")"), nets))
+            except (ParseError, ValueError, RecursionError):
+                zones_skipped += 1
+        return Board(version[0], tuple(footprints), tuple(zones), zones_skipped)
     except BoardParseError:
         raise
     except (ParseError, ValueError, RecursionError) as exc:
