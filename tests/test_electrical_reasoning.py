@@ -1880,3 +1880,76 @@ def test_collect_reports_input_caps_without_passing_skipped_blobs(monkeypatch, p
     assert note["path"] == path
     assert note["outcome"] == "unavailable"
     assert ("256 files" if file_cap else "64 MiB") in note["detail"]
+
+
+@pytest.mark.parametrize(
+    "names, connected, expected, dnp, description",
+    [
+        (("K_1", "K_2", "A_3"), (1, 2), "pin 3 A_3", False, ""),
+        (("A", "A", "K"), (1, 2), "pin 3 K", False, ""),
+        (("K", "K", "A"), (1, 3), None, False, ""),
+        (("K", "K", "A"), (1, 2, 3), None, False, ""),
+        (("1", "2", "3"), (1, 2), "pin names missing", False, ""),
+        (("", "K", "A"), (1, 2), "pin names missing", False, ""),
+        (("K", "A", "X"), (1, 2), "pin stems do not resolve", False, ""),
+        (("K", "A"), (1,), "pin 2 A", False, ""),
+        (("K", "A"), (1, 2), None, False, ""),
+        (("A", "A", "A", "K", "K", "K"), (1, 2), "6 graph pins", False, ""),
+        (("K", "K", "A"), (1, 2), "not fitted", True, ""),
+        (("K", "K", "A"), (1, 2), "pin 3 A", False, "ESD Suppressors"),
+    ],
+)
+def test_dead_protection_topology(names, connected, expected, dnp, description):
+    value = "Clamp-27" if description else "TVS Clamp-27"
+    parts = [
+        ("D1", "Device:Clamp", value, [
+            (str(i), name, "passive", i * 10, 0)
+            for i, name in enumerate(names, 1)
+        ], {"_dnp": dnp, "_description": description}),
+    ]
+    labels = []
+    for i in connected:
+        net = "GND" if i == 1 else f"DATA{i}"
+        parts.append((f"J{i}", f"Connector:Peer{i}", "Peer",
+                      [("1", net, "passive", i * 10, 0)], {}))
+        labels.append((net, i * 10, 0))
+
+    findings, coverage = analyze({"clamps.kicad_sch": design(parts, labels)})
+    warnings = [row for row in findings if row["rule_id"] == "electrical.protection"]
+    device_coverage, = [detail for _, family, detail in coverage
+                        if family == "protection" and detail.startswith("Dead protection devices.")]
+    if expected and expected.startswith(("pin 2 ", "pin 3 ")):
+        warning, = warnings
+        assert warning["severity"] == "warning"
+        assert expected in warning["summary"]
+        assert value in warning["summary"]
+        assert "GND" in warning["summary"]
+        assert "no PCB footprint for this part" in warning["summary"]
+        if len(names) == 3:
+            assert "DATA2" in warning["summary"]
+            assert "return net (GND)" in warning["summary"]
+        assert "Fired: D1 [clamps.kicad_sch]" in device_coverage
+    else:
+        assert not warnings
+        assert "Fired: none" in device_coverage
+        if expected:
+            assert expected in device_coverage
+
+
+@pytest.mark.parametrize("peer_name, expected", [
+    ("DATA_P", "U1 pin 4 (DATA_P)"),
+    ("", "unlabeled (peers: U1 pin 4)"),
+])
+def test_dead_protection_names_unlabeled_nets(peer_name, expected):
+    parts = [
+        ("D1", "Device:Clamp", "TVS Clamp", [
+            ("1", "K", "passive", 10, 0),
+            ("2", "K", "passive", 20, 0),
+            ("3", "A", "passive", 30, 0),
+        ], {}),
+        ("J1", "Connector:Return", "Return", [("1", "GND", "passive", 10, 0)], {}),
+        ("U1", "Interface:Peer", "Peer", [("4", peer_name, "bidirectional", 20, 0)], {}),
+    ]
+    findings, _ = analyze({"clamps.kicad_sch": design(parts, [("GND", 10, 0)])})
+    warning, = [row for row in findings if row["rule_id"] == "electrical.protection"]
+    assert expected in warning["summary"]
