@@ -334,3 +334,46 @@ typedef enum { RADIO_MODE_READY = FN(1, 2), RADIO_MODE_DONE } radio_mode;
     assert surface["system_includes"] == [("driver/uart.h", 6, True)]
     assert surface["enum_members"] == ["RADIO_MODE_READY", "RADIO_MODE_DONE"]
     assert surface["typedef_names"] == ["radio_mode"]
+
+
+@pytest.mark.parametrize(("path", "expected"), [
+    ("esphome/core/hal.h", True),
+    ("project/esphome_util.h", False),
+    ("tools/sdmmc_cmd.h", True),
+    ("tools/my_sdmmc_cmd.h", False),
+    ("deps/catch.hpp", True),
+    ("unity.h", True),
+    ("catch2.hpp", False),
+    ("unity_config.h", False),
+])
+def test_firmware_framework_header_matches_directory_prefix_and_exact_name(path, expected):
+    from extrude.electrical_reasoning import _framework_header
+
+    assert _framework_header(path) is expected
+
+
+@pytest.mark.parametrize("path", [
+    "build/main.c", "fw/CMakeFiles/config.h", "fw/host.build/main.c", "fw/build/regs.def",
+])
+def test_compile_surface_excludes_generated_firmware(path):
+    from extrude.parse.workspace_firmware import read_compile_surface
+
+    surface = read_compile_surface(b"""#define CHIP_REG_PIN 1
+#define __MREG__(n,r,o,l) const uint8_t n = r;
+__MREG__(CHIP_REG_VALUE, 1, 0, 1)
+#include "missing.h"
+#include <stdlib.h>
+enum { CHIP_REG_ENUM };
+typedef int chip_reg_t;
+int x = CHIP_REG_USE;
+""", path)
+    assert surface.pop("is_generated")
+    assert not any(surface.values())
+
+
+def test_compile_surface_keeps_similarly_named_directories():
+    from extrude.parse.workspace_firmware import read_compile_surface
+
+    surface = read_compile_surface(b"#define CHIP_REG_PIN 1\n", "fw/rebuild/CMakeFiles-src/main.c")
+    assert not surface["is_generated"]
+    assert surface["defines"] == ["CHIP_REG_PIN"]

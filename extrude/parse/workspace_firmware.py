@@ -193,16 +193,24 @@ _GUARD = re.compile(r"\A\s*#\s*ifndef\s+(\w+)[^\n]*\n\s*#\s*define\s+\1\b")
 _DECLARING_MREG = re.compile(r"\bconst\s+[A-Za-z_]\w*\s+n\s*=\s*r\s*;")
 
 
+def is_generated_firmware(path):
+    return any(part in {"build", "CMakeFiles"} or part.endswith(".build")
+               for part in path.split("/"))
+
+
 def read_compile_surface(data, path):
     """Read declaration, include and use evidence without preprocessing C."""
-    code, _ = _source_tokens(data)
-    raw_lines = data.decode("utf-8-sig", errors="replace").splitlines()
-    lines = code.splitlines()
     result = dict(
         defines=[], includes=[], system_includes=[], used_macros=[],
         enum_members=[], typedef_names=[], mreg_defines=[], mreg_declaring=False,
         is_vendored=bool(set(path.split("/")[:-1]) & VENDORED_DIRS),
+        is_generated=is_generated_firmware(path),
     )
+    if result["is_generated"]:
+        return result
+    code, _ = _source_tokens(data)
+    raw_lines = data.decode("utf-8-sig", errors="replace").splitlines()
+    lines = code.splitlines()
     is_def = path.endswith(".def")
     depth = 0
     guard = int(bool(_GUARD.match(code)))

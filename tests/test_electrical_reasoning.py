@@ -1789,3 +1789,94 @@ def test_ground_plane_unavailable_without_a_parsed_paired_board(board, detail):
     row, = [row for row in coverage if row[1] == "ground_plane"]
     assert row[2].startswith("Not checked:")
     assert detail in row[2]
+
+
+@pytest.mark.parametrize(("defining_path", "markers", "fires"), [
+    ("fw/nvs.h", set(), False),
+    ("fw/config.h", set(), True),
+    ("vendor/config.h", set(), False),
+    ("third-party/config.h", {"third-party/VENDORED.md"}, False),
+])
+def test_compile_family_requires_project_definition(defining_path, markers, fires):
+    files = {
+        defining_path: b"#define CHIP_REG_PIN 1\n",
+        "examples/main.c": b"int x = CHIP_REG_PIN + CHIP_REG_MISSING;\n",
+    }
+    findings, _ = analyze(files, set(files) | markers)
+    warnings = [f["summary"] for f in findings if f["rule_id"] == "electrical.firmware"]
+    if fires:
+        assert len(warnings) == 1
+        assert "CHIP_REG_MISSING" in warnings[0]
+        assert defining_path in warnings[0]
+    else:
+        assert not warnings
+
+
+def test_compile_family_uses_project_file_when_peer_also_defined_elsewhere():
+    files = {
+        "a/nvs.h": b"#define CHIP_REG_PIN 1\n",
+        "fw/config.h": b"#define CHIP_REG_PIN 2\n",
+        "fw/main.c": b"int x = CHIP_REG_PIN + CHIP_REG_MISSING;\n",
+    }
+    findings, _ = analyze(files)
+    summary, = [f["summary"] for f in findings if f["rule_id"] == "electrical.firmware"]
+    assert "defined family member CHIP_REG_PIN in fw/config.h" in summary
+
+
+def test_compile_check_excludes_generated_uses_includes_and_definitions():
+    files = {
+        "main.c": b'#include "build/regs.def"\n#define CHIP_REG_PIN 1\n'
+                  b'int x = CHIP_REG_MISSING + OTHER_REG_MISSING;\n',
+        "build/regs.def": b"#define CHIP_REG_MISSING 1\n",
+        "tools/CMakeFiles/main.c": b'#include "missing.h"\n'
+                                  b"int x = CHIP_REG_GENERATED;\n",
+        "output/debug.build/defs.h": b"#define OTHER_REG_PIN 1\n",
+    }
+    findings, coverage = analyze(files)
+    summary, = [f["summary"] for f in findings if f["rule_id"] == "electrical.firmware"]
+    assert "CHIP_REG_MISSING" in summary
+    detail, = [detail for _, family, detail in coverage if family == "firmware"]
+    assert "3 generated firmware files excluded" in detail
+
+
+@pytest.mark.parametrize(("path", "file_cap"), [
+    ("fab/dnp.csv", True),
+    ("regs.def", True),
+    ("regs.def", False),
+    ("z.c", False),
+])
+def test_collect_reports_input_caps_without_passing_skipped_blobs(monkeypatch, path, file_cap):
+    from extrude import electrical_reasoning as e, github_history
+
+    large = b" " * (8 * 1024 * 1024)
+    if file_cap:
+        files = {f"{index:03}.c": b"" for index in range(255)}
+        files["fab/bom.csv"] = b"Ref\n"
+    else:
+        files = {f"{index:03}.c": large for index in range(8)}
+    files[path] = b"x"
+    reads = []
+    monkeypatch.setattr(github_history, "inventory", lambda *args, **kwargs: {
+        "files": [{"path": name, "type": "blob"} for name in files],
+        "next_offset": None,
+    })
+
+    def blob(repo, sha, name, **kwargs):
+        reads.append(name)
+        return files[name]
+
+    def analyze_inputs(collected, paths):
+        assert path not in collected
+        assert paths == set(files)
+        assert set(collected) == set(files) - {path}
+        return [], []
+
+    monkeypatch.setattr(github_history, "regular_blob", blob)
+    monkeypatch.setattr(e, "analyze", analyze_inputs)
+    findings, coverage = e.collect("owner/repo", "a" * 40)
+    assert not findings
+    assert (path in reads) is not file_cap
+    note, = coverage
+    assert note["path"] == path
+    assert note["outcome"] == "unavailable"
+    assert ("256 files" if file_cap else "64 MiB") in note["detail"]
