@@ -382,6 +382,103 @@ def _ground_plane(board, path, emit):
     return detail + "."
 
 
+def _is_protection_device(part):
+    return re.search(
+        r"(?i)(ESD|TVS|transient.{0,20}suppress|surge.{0,20}protect)",
+        part.symbol + " " + part.value + " " + part.properties.get("_symbol_description", ""),
+    ) is not None
+
+
+def _pin_stem(name):
+    return name.rstrip("_0123456789")
+
+
+def _dead_protection_devices(parts, peers, names, ground, board_path, board_references, emit):
+    def net_name(part, pin):
+        labels = names(pin.net)
+        if labels:
+            return ", ".join(labels)
+        other_pins = sorted(
+            (peer for peer in peers(pin)
+             if (peer.path, peer.reference) != (part.path, part.reference)),
+            key=lambda peer: (peer.reference, peer.number, peer.path),
+        )
+
+        def describe(peer):
+            label = f"{peer.reference} pin {peer.number}"
+            return f"{label} ({peer.name})" if peer.name else label
+
+        named = [
+            peer for peer in other_pins
+            if _pin_stem(peer.name) and peer.name != "~"
+        ]
+        if named:
+            return describe(max(named, key=lambda peer: (
+                peer.kind not in {"passive", "unspecified"},
+                len(_pin_stem(peer.name)),
+            )))
+        peer_list = ", ".join(map(describe, other_pins))
+        return f"unlabeled (peers: {peer_list})" if peer_list else "unlabeled (no peer pins)"
+
+    judged, skipped, fired = [], [], []
+    for part in parts:
+        if not _is_protection_device(part):
+            continue
+        locator = f"{part.reference} [{part.path}]"
+        pins = part.pins
+        if not part.fitted:
+            skipped.append(f"{locator} (not fitted)")
+            continue
+        if len(pins) not in {2, 3}:
+            skipped.append(f"{locator} ({len(pins)} graph pins, expected 2 or 3)")
+            continue
+        if len(pins) == 3:
+            stems = [_pin_stem(pin.name) for pin in pins]
+            if not all(stems) or len(set(stems)) != 2:
+                reason = "pin names missing" if not all(stems) else "pin stems do not resolve a common terminal"
+                skipped.append(f"{locator} ({reason})")
+                continue
+            terminals = [pin for pin, stem in zip(pins, stems) if stems.count(stem) == 1]
+        else:
+            terminals = pins
+
+        judged.append(locator)
+        floating = [pin for pin in terminals if len(peers(pin)) == 1]
+        if not floating:
+            continue
+        fired.append(locator)
+        terminal_text = ", ".join(f"pin {pin.number} {pin.name}".strip() for pin in floating)
+        if len(pins) == 3:
+            channels = [pin for pin in pins if pin is not floating[0]]
+            channel_names = [net_name(part, pin) for pin in channels]
+            return_net = next((name for pin, name in zip(channels, channel_names) if ground(pin.net)), "GND")
+            message = (
+                f"{part.value} has a floating common terminal ({terminal_text}). "
+                f"Channel nets: {' and '.join(channel_names)}. No channel can conduct. "
+                f"Connect the common terminal (pin {floating[0].number}) to the return net ({return_net})."
+            )
+        else:
+            other_nets = [
+                f"pin {pin.number} on {net_name(part, pin)}"
+                for pin in pins if pin is not floating[0]
+            ]
+            message = (
+                f"{part.value} cannot conduct with an unconnected terminal (floating: {terminal_text}). "
+                f"Other terminal: {'; '.join(other_nets)}. Connect the floating terminal(s) to complete the protection path."
+            )
+        if board_path is None or (board_references is not None and part.reference not in board_references):
+            message += " (no PCB footprint for this part — schematic-level defect)"
+        emit("protection", part, message, floating)
+
+    if judged or skipped:
+        return (
+            f"Judged: {', '.join(judged) or 'none'}. "
+            f"Skipped: {', '.join(skipped) or 'none'}. "
+            f"Fired: {', '.join(fired) or 'none'}."
+        )
+    return ""
+
+
 def _analyze_design(
     files, paths=None, inventory_complete=True, instance_paths=None, root_schematics=()
 ):
@@ -678,16 +775,7 @@ def _analyze_design(
                         )
             data = [p for p in pins if p.name in {"D+", "D-", "DP", "DM"}]
             protected = any(
-                re.search(
-                    r"(?i)(ESD|TVS|transient.{0,20}suppress|surge.{0,20}protect)",
-                    byref[q.path, q.reference].symbol
-                    + " "
-                    + byref[q.path, q.reference].value
-                    + " "
-                    + byref[q.path, q.reference].properties.get(
-                        "_symbol_description", ""
-                    ),
-                )
+                _is_protection_device(byref[q.path, q.reference])
                 for p in data
                 for q in peers(p)
                 if q.reference != part.reference
@@ -1556,6 +1644,11 @@ def _analyze_design(
                 "Not checked: full operating limits, module internals and design intent are not inferred. Findings cover only supported explicit topology and metadata.",
             )
         )
+    protection_detail = _dead_protection_devices(
+        g.parts, peers, names, ground, board_path, board_references, emit
+    )
+    if protection_detail:
+        coverage.append(("", "protection", "Dead protection devices. " + protection_detail))
     return findings, coverage
 
 
@@ -1952,6 +2045,14 @@ def analyze(files, paths=None):
     coverage = [row for row in coverage if row[1] != "ground_plane"]
     coverage.append(("", "ground_plane", " | ".join(ground_plane)
                      or "Not checked: no paired PCB with schematic parts."))
+    device_rows = [
+        row for row in coverage
+        if row[1] == "protection" and row[2].startswith("Dead protection devices. ")
+    ]
+    coverage = [row for row in coverage if row not in device_rows]
+    device_details = dict.fromkeys(row[2].removeprefix("Dead protection devices. ") for row in device_rows)
+    coverage.append(("", "protection", "Dead protection devices. "
+                     + (" | ".join(device_details) or "No identifiable protection parts.")))
     findings = _dedupe_findings(findings)
     return findings, list(dict.fromkeys(coverage))
 
