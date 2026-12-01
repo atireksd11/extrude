@@ -218,3 +218,71 @@ def test_overflowing_schematic_unit_degrades_per_file():
     findings, coverage = electrical.analyze({**good_design(), "bad.kicad_sch": malformed})
     assert_good(findings)
     assert any(path == "bad.kicad_sch" and detail.startswith("Not checked:") for path, _, detail in coverage)
+
+
+def graphics(fill_type):
+    return (
+        f'(polyline (pts (xy 0 0) (xy 1 1)) (stroke (width 0) (type default)) '
+        f'(fill (type {fill_type})))'
+    ).encode()
+
+
+@pytest.mark.parametrize("fill_type", ["color", "unknown_fill", "none"])
+def test_graph_resolves_pins_with_or_without_supported_graphics(fill_type):
+    path = "board.kicad_sch"
+    source = design(
+        [("U4", "Test:X", "Part", [("7", "Signal", "output", 10, 15)],
+          {"_description": "Test description"})],
+        labels=[("SIGNAL", 10, 15)],
+    ).replace(b'(symbol "X_1_1"', b'(symbol "X_1_1" ' + graphics(fill_type))
+    graph = electrical_graph.build({path: source})
+    part, = graph.parts
+    pin, = part.pins
+    assert part.reference == "U4"
+    assert part.properties["_symbol_description"] == "Test description"
+    assert (pin.number, pin.name, pin.kind, pin.net) == ("7", "Signal", "output", (path, 10, 15))
+    assert graph.names[pin.net] == {"SIGNAL"}
+    expected = [(path, "Recovered U4 pins without symbol graphics (Test:X): ValueError")]
+    assert graph.issues == ([] if fill_type == "none" else expected)
+
+
+@pytest.mark.parametrize("bad_at", [b"", b"(at invalid 0 0)"])
+def test_graph_skips_symbol_with_unsupported_graphics_and_malformed_pins(bad_at):
+    path = "board.kicad_sch"
+    source = design([
+        ("U4", "Test:X", "Bad", [("1", "Bad", "input", 10, 15)], {}),
+        ("U5", "Test:Y", "Good", [("1", "Good", "output", 20, 25)], {}),
+    ]).replace(
+        b'(symbol "X_1_1" (pin input line (at 10 -15 0)',
+        b'(symbol "X_1_1" ' + graphics("color") + b' (pin input line ' + bad_at,
+    )
+    graph = electrical_graph.build({path: source})
+    part, = graph.parts
+    assert part.reference == "U5"
+    assert len(part.pins) == 1
+    assert graph.issues == [(path, "Not checked: U4 embedded symbol is missing.")]
+
+
+def test_graph_recovers_both_unit_one_variants_in_nest_shape():
+    path = "board.kicad_sch"
+    pin_defs = [
+        (str(number), f"P{number}", "passive", number, 0)
+        for number in range(10, 106)
+    ]
+    source = design([("U4", "Test:X", "Part", pin_defs, {})])
+    variant_pins = b" ".join(
+        f'(pin passive line (at {n} 0 0) (name "P{n}") (number "{n}"))'.encode()
+        for n in range(1, 10)
+    )
+    source = source.replace(
+        b'(symbol "X_1_1"',
+        b'(symbol "X_1_1" ' + variant_pins
+        + b') (symbol "X_2_1" (pin passive line (at 106 0 0) (name "P106") (number "106")))'
+        + b' (symbol "X_1_0" ' + graphics("color"),
+    )
+    graph = electrical_graph.build({path: source})
+    part, = graph.parts
+    assert part.reference == "U4"
+    assert len(part.pins) == 105
+    assert {pin.number for pin in part.pins} == {str(n) for n in range(1, 106)}
+    assert graph.issues == [(path, "Recovered U4 pins without symbol graphics (Test:X): ValueError")]
