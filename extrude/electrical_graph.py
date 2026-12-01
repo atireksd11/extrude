@@ -4,11 +4,13 @@ Embedded symbol geometry is authoritative. Crossings connect only at endpoints,
 placed pins/labels or explicit junctions. Each sheet has its own local namespace.
 """
 
+import math
 import re
 from dataclasses import dataclass, field
 from collections import defaultdict
 from kicad_tools.schema import Schematic
-from kicad_tools.sexp import parse_string
+from kicad_tools.schema.library import LibraryPin, LibrarySymbol, _parse_unit_index
+from kicad_tools.sexp import SExp, parse_string
 from kicad_tools.core.symbol_transform import symbol_to_sheet_offset
 from extrude.parse.kicad_pcb import _PARSE_LOCK
 
@@ -60,6 +62,48 @@ class Graph:
     issues: list = field(default_factory=list)
 
 
+def _recover_symbol_pins(root: SExp, lib_id: str) -> LibrarySymbol | None:
+    library = root.find_child("lib_symbols")
+    if library is None:
+        return None
+    definition = next(
+        (node for node in library.find_children("symbol") if node.get_string(0) == lib_id),
+        None,
+    )
+    if definition is None:
+        return None
+
+    short_name = lib_id.split(":", 1)[-1]
+    units = {}
+    for symbol in definition.find_children("symbol"):
+        unit = _parse_unit_index(symbol.get_string(0) or "", short_name)
+        for pin in symbol.find_all("pin"):
+            units[id(pin)] = unit if unit and unit >= 1 else 1
+
+    pins = []
+    for node in definition.find_all("pin"):
+        at = node.find_child("at")
+        if at is None:
+            return None
+        x, y = at.get_float(0), at.get_float(1)
+        if x is None or y is None or not (math.isfinite(x) and math.isfinite(y)):
+            return None
+        pin = LibraryPin.from_sexp(node, unit=units.get(id(node), 1))
+        name = node.find_child("name")
+        if not node.get_string(0) or not pin.number or name is None or name.get_string(0) is None:
+            return None
+        pins.append(pin)
+    if not pins:
+        return None
+
+    properties = {
+        "Description": prop.get_string(1) or ""
+        for prop in definition.find_children("property")
+        if prop.get_string(0) == "Description"
+    }
+    return LibrarySymbol(name=lib_id, properties=properties, pins=pins)
+
+
 def build(files: dict[str, bytes], instance_paths: dict[str, str] | None = None) -> Graph:
     """Build one revision. Inputs must be regular blobs, never followed symlinks."""
     graph = Graph()
@@ -97,7 +141,21 @@ def build(files: dict[str, bytes], instance_paths: dict[str, str] | None = None)
                 instance_path = (instance_paths or {}).get(path, "")
                 for sym in symbols:
                     reference = sym.instance_reference(instance_path) or sym.reference
-                    lib = sch.get_lib_symbol_resolved(sym.lib_id)
+                    try:
+                        lib = sch.get_lib_symbol_resolved(sym.lib_id)
+                    except ValueError as exc:
+                        try:
+                            lib = _recover_symbol_pins(root, sym.lib_id)
+                        except ValueError:
+                            lib = None
+                        if lib is not None:
+                            graph.issues.append(
+                                (
+                                    path,
+                                    f"Recovered {reference} pins without symbol graphics "
+                                    f"({sym.lib_id}): {type(exc).__name__}",
+                                )
+                            )
                     if lib is None:
                         graph.issues.append(
                             (
