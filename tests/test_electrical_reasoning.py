@@ -2,10 +2,13 @@
 
 import json
 import math
+from types import SimpleNamespace
+
 import pytest
 from extrude.electrical_graph import _is_dnp_value, build
 from extrude.electrical_reasoning import (
-    _dedupe_findings, _revision_base, analyze, capacitance, inductance, resistance, volts,
+    _capacitor_voltage_rating, _dedupe_findings, _revision_base, analyze, capacitance,
+    inductance, resistance, volts,
 )
 from extrude.workspace_audit import Finding, Coverage
 
@@ -268,6 +271,85 @@ def test_cap_derating_and_corrected_rating():
     assert any("79.4%" in s for s in summaries({"a.kicad_sch": design([part], labels)}))
     corrected = (*part[:2], "100uF 16V", *part[3:])
     assert summaries({"a.kicad_sch": design([corrected], labels)}) == []
+
+
+@pytest.mark.parametrize(
+    "code,expected",
+    [
+        ("0J", 6.3), ("1A", 10), ("1C", 16), ("1E", 25), ("1V", 35),
+        ("1H", 50), ("1J", 63), ("1K", 80), ("2A", 100),
+        ("J", 6.3), ("A", 10), ("C", 16), ("E", 25), ("V", 35), ("H", 50), ("K", 80),
+    ],
+)
+def test_panasonic_voltage_codes(code, expected):
+    part = SimpleNamespace(value=f"EEEFN{code}100UP", properties={})
+    assert _capacitor_voltage_rating(part) == expected
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        ("EEE-FN1V680UP", 35), ("EEEFN1V680UV", 35), ("EEEFN1V220R", 35),
+        ("EEEFN1C470UR", 16), ("EEEFN0J151UR", 6.3), ("EEEFN1H820XUL", 50),
+        ("EEEFN1J100P", 63), ("EEEFN1K100XP", 80), ("EEEFN2A100V", 100),
+        ("EEEFNA331XUL", 10), ("EEEFNJ471XUL", 6.3),
+        ("EEEFNC271XUL", 16), ("EEEFNE151XUL", 25),
+        ("16V", 16), ("6.3V", 6.3), ("1V8", 1.8), ("3V3", 3.3), ("4.7µF 16V", 16),
+        ("22uF/6.3V/20%/X5R/C0603", 6.3), ("12pF/50V(5%)(NC)", 50),
+        ("EEE-FN9Z999UP", None), ("10uF", None),
+    ],
+)
+def test_capacitor_rating_value(value, expected):
+    assert _capacitor_voltage_rating(SimpleNamespace(value=value, properties={})) == expected
+
+
+@pytest.mark.parametrize("key", ["MPN", "Part Number", "Manufacturer Part Number"])
+def test_capacitor_rating_from_mpn_property(key):
+    part = SimpleNamespace(value="68µF", properties={key: "Panasonic (EEE-FN1V680UP)"})
+    assert _capacitor_voltage_rating(part) == 35
+
+
+@pytest.mark.parametrize(
+    "value,properties,expected",
+    [
+        ("10uF", {"Rated Voltage": "16V"}, 16),
+        ("10uF", {"MPN": "EEE-FN9V999UP", "Voltage": "35V"}, None),
+        ("EEE-FN9Z999UP", {"MPN": "EEE-FN1V680UP", "Voltage": "35V"}, None),
+        ("XEEE-FN9Z999UP 16V", {}, 16),
+        ("EEE-FN9Z999UP-extra 16V", {}, 16),
+    ],
+)
+def test_capacitor_rating_precedence_and_token_boundaries(value, properties, expected):
+    assert _capacitor_voltage_rating(SimpleNamespace(value=value, properties=properties)) == expected
+
+
+@pytest.mark.parametrize(
+    "value,rail,expected,unrated",
+    [
+        ("EEE-FN1V680UP", "12V", None, False),
+        ("EEE-FN1V680UP", "30V", "85.7% of 35V rating", False),
+        ("4.7µF 16V", "12V", "75.0% of 16V rating", False),
+        ("EEE-FN9Z999UP", "12V", None, True),
+        ("22uF/6.3V/20%/X5R/C0603", "5V", "79.4% of 6.3V rating", False),
+        ("EEEFNA331XUL", "12V", "120.0% of 10V rating", False),
+    ],
+)
+def test_capacitor_derating_with_resolved_rating(value, rail, expected, unrated):
+    part = (
+        "C1", "Device:C", value,
+        [("1", "~", "passive", 0, 0), ("2", "~", "passive", 10, 0)], {},
+    )
+    path = "board.kicad_sch"
+    findings, coverage = analyze({path: design([part], [(rail, 0, 0), ("GND", 10, 0)])})
+    derating = [row["summary"] for row in findings if row["rule_id"] == "electrical.capacitor"]
+    if expected is None:
+        assert derating == []
+    else:
+        assert len(derating) == 1 and expected in derating[0]
+    assert ((
+        path, "capacitor",
+        "Not checked: C1 capacitor voltage rating could not be determined from its value",
+    ) in coverage) == unrated
 
 
 @pytest.mark.parametrize(

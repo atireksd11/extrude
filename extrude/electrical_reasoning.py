@@ -40,6 +40,28 @@ FAMILIES = (
 VBUS_NAME = re.compile(r"(?i)\+?VBUS(?:_.*|[A-Z])?")
 _GROUND_NAME = re.compile(r"(?i)(GND[A-Z]*|AGND|DGND|VSS)")
 
+PANASONIC_MPN_VOLTAGE_CODES = {
+    "0J": 6.3,  # FN series catalog, R.voltage code table.
+    "1A": 10,  # FN series catalog, R.voltage code table.
+    "1C": 16,  # FN series catalog, R.voltage code table.
+    "1E": 25,  # FN series catalog, R.voltage code table.
+    "1V": 35,  # FN series catalog, R.voltage code table.
+    "1H": 50,  # FN series catalog, R.voltage code table.
+    "1J": 63,  # FN series catalog, R.voltage code table.
+    "1K": 80,  # FN series catalog, R.voltage code table.
+    "2A": 100,  # FN series catalog, R.voltage code table.
+    "J": 6.3,  # FN series catalog, omission footnote (0J).
+    "A": 10,  # FN series catalog, omission footnote (1A).
+    "C": 16,  # FN series catalog, omission footnote (1C).
+    "E": 25,  # FN series catalog, omission footnote (1E).
+    "V": 35,  # FN series catalog, omission footnote (1V).
+    "H": 50,  # FN series catalog, omission footnote (1H).
+    "K": 80,  # FN series catalog, omission footnote (1K).
+}
+_PANASONIC_CAPACITOR_MPN = re.compile(
+    r"(?<![\w-])EEE-?[A-Z]{1,3}([0-9][A-Z]|[A-Z])[0-9]{3}[A-Z0-9]+(?![\w-])"
+)
+
 
 REVISION_SUFFIX_RE = re.compile(
     r"(?:-revision-[A-Za-z0-9]+|-rev[A-Za-z0-9]*|_rev[A-Za-z0-9]*"
@@ -129,6 +151,26 @@ def _capacitor_dielectric(footprint):
 def volts(text):
     m = re.search(r"(?i)(\d+(?:\.\d+)?)\s*V(\d*)", text)
     return float(m[1] + ("." + m[2] if m[2] else "")) if m else None
+
+
+def _capacitor_voltage_rating(part):
+    properties = [
+        (re.sub(r"[^a-z]", "", key.lower()), value)
+        for key, value in part.properties.items()
+    ]
+    mpns = [
+        value for key, value in properties
+        if key in {"mpn", "partnumber", "manufacturerpartnumber"}
+    ]
+    for value in [part.value, *mpns]:
+        match = _PANASONIC_CAPACITOR_MPN.search(value)
+        if match:
+            return PANASONIC_MPN_VOLTAGE_CODES.get(match[1])
+    voltages = [
+        value for key, value in properties
+        if key in {"voltage", "voltagerating", "ratedvoltage"}
+    ]
+    return volts(" ".join([part.value, *voltages]))
 
 
 def output_voltage(description):
@@ -867,19 +909,13 @@ def _analyze_design(
                 pins,
             )
         if part.reference.startswith("C") and len(pins) == 2 and part.fitted:
-            rating = volts(
-                " ".join(
-                    [
-                        part.value,
-                        *[
-                            v
-                            for k, v in part.properties.items()
-                            if re.sub(r"[^a-z]", "", k.lower())
-                            in {"voltage", "voltagerating", "ratedvoltage"}
-                        ],
-                    ]
-                )
-            )
+            rating = _capacitor_voltage_rating(part)
+            if rating is None:
+                coverage.append((
+                    part.path,
+                    "capacitor",
+                    f"Not checked: {part.reference} capacitor voltage rating could not be determined from its value",
+                ))
             a, b = (voltage(p.net) for p in pins)
             if rating and a is not None and b is not None and abs(a - b) > 0.7 * rating:
                 emit(
