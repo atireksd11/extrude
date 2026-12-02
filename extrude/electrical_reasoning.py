@@ -37,6 +37,7 @@ FAMILIES = (
 )
 
 
+VBUS_NAME = re.compile(r"(?i)\+?VBUS(?:_.*|[A-Z])?")
 _GROUND_NAME = re.compile(r"(?i)(GND[A-Z]*|AGND|DGND|VSS)")
 
 
@@ -546,8 +547,8 @@ def _analyze_design(
         vals = {v for v in candidates if v is not None}
         if len(vals) == 1:
             return vals.pop()
-        if any(re.fullmatch(r"(?i)\+?VBUS(?:_.*)?", n) for n in names(net)) or any(
-            p.name == "VBUS" for p in g.nets.get(net, [])
+        if any(VBUS_NAME.fullmatch(n) for n in names(net)) or any(
+            VBUS_NAME.fullmatch(p.name) for p in g.nets.get(net, [])
         ):
             return 5.0
         return None
@@ -1215,7 +1216,7 @@ def _analyze_design(
                 source = opposite(hi, p.net)
                 vin = voltage(source)
                 if any("VBUS" in n.upper() for n in names(source)) or any(
-                    q.name == "VBUS" for q in g.nets.get(source, [])
+                    VBUS_NAME.fullmatch(q.name) for q in g.nets.get(source, [])
                 ):
                     vin = 5.25
                 out = (

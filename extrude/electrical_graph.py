@@ -191,7 +191,7 @@ def build(files: dict[str, bytes], instance_paths: dict[str, str] | None = None)
                                 reference, pin.number, pin.name, pin.type, path, key
                             )
                         )
-                        if sym.lib_id.startswith("power:") and sym.value != "PWR_FLAG":
+                        if (sym.lib_id.startswith("power:") or reference.startswith("#PWR")) and sym.value not in {"", "PWR_FLAG"}:
                             tag = ("global", sym.value)
                             if tag in labels:
                                 join(key, labels[tag])
