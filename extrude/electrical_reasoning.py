@@ -198,7 +198,7 @@ def fitted_on_board(part):
     )
 
 
-def _firmware_crosscheck(files, graph, footprints, board_path, emit):
+def _firmware_binding_inputs(files):
     from extrude.parse.workspace_firmware import read_pin_bindings, read_uart_gates
 
     issues = []
@@ -210,6 +210,11 @@ def _firmware_crosscheck(files, graph, footprints, board_path, emit):
             bindings.extend(read_pin_bindings(data, path, issues=issues, define_names=define_names))
             gates.extend(read_uart_gates(data, path))
 
+    return bindings, gates, issues, define_names
+
+
+def _firmware_crosscheck(files, graph, footprints, board_path, emit):
+    bindings, gates, issues, define_names = _firmware_binding_inputs(files)
     if not bindings and not gates:
         return issues + ["No literal pin binding or firmware-required ESP32 UART gate"]
     if not footprints:
@@ -522,16 +527,18 @@ def _dead_protection_devices(parts, peers, names, ground, board_path, board_refe
     return ""
 
 
-def _analyze_design(
-    files, paths=None, inventory_complete=True, instance_paths=None, root_schematics=()
-):
-    """Pure entry point used by production and pinned-repository evaluation."""
-    paths = set(paths or files)
-    g = build(files, instance_paths=instance_paths)
-    findings = []
-    coverage = []
-    seen = set()
+def _record_ground_plane(board, board_path, emit, coverage):
+    coverage.append(("", "ground_plane", _ground_plane(board, board_path, emit)))
 
+
+def _board_parse_coverage(board_path, exc):
+    return [
+        _not_checked(board_path, "clock", f"PCB footprint inventory could not be parsed: {exc}"),
+        _not_checked("", "ground_plane", f"{board_path} could not be parsed: {exc}"),
+    ]
+
+
+def _design_emitter(findings, coverage, seen):
     def emit(family, part, message, pins=(), other=(), *, separator=": "):
         if len(findings) >= 500:
             item = (
@@ -564,6 +571,20 @@ def _analyze_design(
                 ],
             )
         )
+
+    return emit
+
+
+def _analyze_design(
+    files, paths=None, inventory_complete=True, instance_paths=None, root_schematics=()
+):
+    """Pure entry point used by production and pinned-repository evaluation."""
+    paths = set(paths or files)
+    g = build(files, instance_paths=instance_paths)
+    findings = []
+    coverage = []
+    seen = set()
+    emit = _design_emitter(findings, coverage, seen)
 
     def peers(pin):
         return g.nets.get(pin.net, [])
@@ -604,15 +625,12 @@ def _analyze_design(
         try:
             board = parse_board(files[board_path])
             board_footprints = board.footprints
-            coverage.append(("", "ground_plane", _ground_plane(board, board_path, emit)))
+            _record_ground_plane(board, board_path, emit, coverage)
             board_by_reference = {p.reference: p for p in board_footprints}
             board_references = set(board_by_reference)
             electrical_board_refs = {p.reference for p in board_footprints if p.pads}
         except ValueError as exc:
-            coverage.append(_not_checked(
-                board_path, "clock", f"PCB footprint inventory could not be parsed: {exc}"
-            ))
-            coverage.append(_not_checked("", "ground_plane", f"{board_path} could not be parsed: {exc}"))
+            coverage.extend(_board_parse_coverage(board_path, exc))
     if board_references is not None:
         physical = [p for p in g.parts if not p.reference.startswith("#")
                     and p.properties.get("_on_board", "True") == "True"]
@@ -1686,7 +1704,7 @@ def _analyze_design(
     )
     if protection_detail:
         coverage.append(("", "protection", "Dead protection devices. " + protection_detail))
-    return findings, coverage
+    return findings, coverage, bool(g.parts)
 
 
 def _not_checked(path, family, reason):
@@ -1980,6 +1998,7 @@ def analyze(files, paths=None):
     childpaths = {p for dependencies in children.values() for _, p in dependencies}
     roots = sorted(set(sheets) - childpaths)
     visited = set()
+    has_schematic_parts = False
     for root in roots:
         selected = set()
         repeated = set()
@@ -2049,7 +2068,7 @@ def analyze(files, paths=None):
             inputs[paired_board] = files[paired_board]
         complete = not repeated and all(child in sheets for p in selected for _, child in children[p])
         try:
-            f, c = _analyze_design(
+            f, c, has_parts = _analyze_design(
                 inputs, paths, inventory_complete=complete, instance_paths=instance_paths,
                 root_schematics=(root,),
             )
@@ -2058,13 +2077,38 @@ def analyze(files, paths=None):
             continue
         findings.extend(f)
         coverage.extend(c)
+        has_schematic_parts |= has_parts
+    if not has_schematic_parts:
+        board_path = next((p for p in files if p.endswith(".kicad_pcb")), None)
+        if board_path:
+            from extrude.parse.kicad_pcb import parse_board
+
+            try:
+                board = parse_board(files[board_path])
+                # Footprint geometry checks will also run here once available.
+                emit = _design_emitter(findings, coverage, set())
+                _record_ground_plane(board, board_path, emit, coverage)
+            except ValueError as exc:
+                coverage.extend(_board_parse_coverage(board_path, exc))
+            coverage.extend([
+                (board_path, "graph",
+                 "Not checked: no native .kicad_sch schematic — legacy .sch unsupported; schematic-side checks not run."),
+                (board_path, "assembly",
+                 "Not checked: no schematic parts — pin count, MPN↔footprint and assembly comparison not run."),
+            ])
+            bindings, gates, _, _ = _firmware_binding_inputs(files)
+            if bindings or gates:
+                coverage.append((
+                    board_path, "firmware cross-check",
+                    "Not checked: no schematic parts — firmware pin binding and UART cross-checks not run.",
+                ))
     # Shared footprints can belong to any root. A paired board has a known root.
     board_roots = {root.removesuffix(".kicad_sch") + ".kicad_pcb": (root,) for root in roots}
     for path, data in files.items():
         if not path.endswith((".kicad_pcb", ".kicad_mod")):
             continue
         try:
-            f, c = _analyze_design(
+            f, c, _ = _analyze_design(
                 {path: data}, paths, root_schematics=board_roots.get(path, roots)
             )
         except (ValueError, OSError, RecursionError) as exc:
