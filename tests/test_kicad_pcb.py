@@ -1,6 +1,47 @@
 import pytest
 
-from extrude.parse.kicad_pcb import Board, BoardParseError, Zone, compare_boards, parse_board
+from extrude.parse.kicad_pcb import (
+    Board, BoardParseError, Zone, _forms, _parse_form, _string_field, compare_boards, parse_board,
+)
+
+
+@pytest.mark.parametrize(("form", "version"), [("module", 20171130), ("footprint", 20211014)])
+def test_unquoted_semicolon_in_footprint_description(form, version):
+    description = (
+        "SOT-563-6;https://www.ti.com/lit/ds/symlink/tps62a02a.pdf?ts=1713163235452"
+        "&ref_url=https%253A%252F%252Fwww.ti.com%252Fproduct%252FTPS62A02A"
+        "%252Fpart-details%252FTPS62A02ADRLR"
+    )
+    text = (
+        f'(kicad_pcb (version {version})'
+        f' ({form} Test:A (layer F.Cu) (at 1 2) (descr {description})))'
+    )
+    footprint, = parse_board(text.encode()).footprints
+    assert footprint.library == "Test:A"
+    span, = (text[start:end] for name, start, end in _forms(text) if name == form)
+    assert _string_field(_parse_form(span), "descr") == description
+
+
+def test_kicad_line_comments_do_not_affect_board_spans():
+    board = parse_board(b'''(kicad_pcb
+# unmatched ) " in a comment at column one
+      (version 20171130)
+      (module Test:A (layer F.Cu) (at 1 2)
+        # unmatched ( " in an indented comment
+        (fp_text value "value; with spaces ) ("))
+    )''')
+    footprint, = board.footprints
+    assert dict(footprint.properties)["Value"] == "value; with spaces ) ("
+
+
+def test_semicolon_at_token_start_does_not_comment_out_closing_delimiters():
+    text = '(kicad_pcb (version 20171130) (module Test:A (descr ;example)))'
+    assert [name for name, _, _ in _forms(text)] == ["version", "module"]
+
+
+def test_semicolon_does_not_hide_an_unexpected_board_atom():
+    with pytest.raises(BoardParseError, match="unexpected atom"):
+        parse_board(b"(kicad_pcb (version 20171130) ;unexpected\n)")
 
 
 @pytest.mark.parametrize(("rows", "reference", "value"), [
