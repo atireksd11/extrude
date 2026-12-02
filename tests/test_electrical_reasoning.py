@@ -5,7 +5,7 @@ import math
 import pytest
 from extrude.electrical_graph import _is_dnp_value, build
 from extrude.electrical_reasoning import (
-    _dedupe_findings, _revision_base, analyze, capacitance, inductance, resistance,
+    _dedupe_findings, _revision_base, analyze, capacitance, inductance, resistance, volts,
 )
 from extrude.workspace_audit import Finding, Coverage
 
@@ -1953,3 +1953,98 @@ def test_dead_protection_names_unlabeled_nets(peer_name, expected):
     findings, _ = analyze({"clamps.kicad_sch": design(parts, [("GND", 10, 0)])})
     warning, = [row for row in findings if row["rule_id"] == "electrical.protection"]
     assert expected in warning["summary"]
+
+
+def power_marker(ref, library_id, value, x):
+    return (ref, library_id, value, [("1", "", "power_in", x, 0)], {})
+
+
+@pytest.mark.parametrize("with_pullup", [True, False])
+def test_custom_power_marker_supplies_i2c_pullup(with_pullup):
+    pin = [("1", "SDA", "bidirectional", 0, 0)]
+    parts = [
+        ("U1", "Generic:Controller", "controller", pin, {}),
+        ("U2", "Generic:Sensor", "sensor", pin, {}),
+        power_marker("#PWR01", "CustomLib:MY_3V3", "3V3", 20),
+    ]
+    if with_pullup:
+        parts.append(resistor("R1", "4.7k", (0, 0), (20, 0)))
+    files = {"board.kicad_sch": design(parts, [("I2C_SDA", 0, 0)])}
+    graph = build(files)
+    rail = next(part.pins[0].net for part in graph.parts if part.reference == "#PWR01")
+    assert graph.names[rail] == {"3V3"}
+    assert volts(next(iter(graph.names[rail]))) == 3.3
+    assert {p.reference for p in graph.nets[rail]} == (
+        {"#PWR01", "R1"} if with_pullup else {"#PWR01"}
+    )
+    assert any(f["rule_id"] == "electrical.pullup" for f in analyze(files)[0]) == (
+        not with_pullup
+    )
+
+
+@pytest.mark.parametrize("library_id", ["CustomLib:Rail", "power:Rail"])
+def test_same_power_value_joins_across_sheets(library_id):
+    files = {
+        "first.kicad_sch": design([power_marker("#PWR01", library_id, "3V3", 10)]),
+        "second.kicad_sch": design([power_marker("#PWR02", library_id, "3V3", 20)]),
+    }
+    graph = build(files)
+    assert len(graph.nets) == 1
+    net, pins = next(iter(graph.nets.items()))
+    assert graph.names[net] == {"3V3"}
+    assert {p.reference for p in pins} == {"#PWR01", "#PWR02"}
+
+
+@pytest.mark.parametrize(
+    "library_prefix,value,count",
+    [("power", "PWR_FLAG", 2), ("CustomLib", "PWR_FLAG", 2),
+     ("CustomLib", "", 2), ("power", "", 20)],
+)
+def test_excluded_power_values_leave_nets_separate(library_prefix, value, count):
+    parts = [
+        power_marker(f"#PWR{i:02}", f"{library_prefix}:Rail{i}", value, 10 * i)
+        for i in range(count)
+    ]
+    graph = build({"board.kicad_sch": design(parts)})
+    assert len(graph.nets) == count
+    assert all(len(pins) == 1 and not graph.names.get(net) for net, pins in graph.nets.items())
+
+
+@pytest.mark.parametrize(
+    "label,pin_name,expected",
+    [
+        ("VBUSR", "VDD", 5.0),
+        ("VBUSA", "VDD", 5.0),
+        ("VBUS__1", "VDD", 5.0),
+        ("VBUS", "VDD", 5.0),
+        ("VBUSCTRL", "VDD", None),
+        ("USB_VBUS_PIN", "VDD", None),
+        ("VBUS1", "VDD", None),
+        ("VBUS2", "VDD", None),
+        (None, "VBUSR", 5.0),
+        (None, "VBUS__2", 5.0),
+        ("GNDR", "VDD", 0.0),
+        ("+3V3R", "VDD", 3.3),
+        ("+5VR", "VDD", 5.0),
+    ],
+)
+def test_voltage_evidence_through_analyze(label, pin_name, expected):
+    parts = [
+        ("U3", "Interface:Bridge", "CP2102-GMR_NRND",
+         [("6", "VDD", "passive", 0, 0), ("7", "REGIN", "power_in", 10, 0)], {}),
+        ("J1", "Connector:Source", "source", [("1", pin_name, "power_in", 0, 0)], {}),
+    ]
+    labels = [(label, 0, 0)] if label else []
+    labels.append(("3V3", 10, 0))
+    findings, coverage = analyze({"board.kicad_sch": design(parts, labels)})
+    overvoltage = [f["summary"] for f in findings if f["rule_id"] == "electrical.overvoltage" and "pin 6 VDD" in f["summary"]]
+    unknown = any("VDD net voltage is unknown" in row[2] for row in coverage)
+    if expected == 5.0:
+        assert len(overvoltage) == 1 and "on a 5 V net" in overvoltage[0]
+    else:
+        assert not overvoltage
+    assert unknown == (expected is None)
+
+
+def test_existing_named_supply_voltage():
+    assert volts("S3_3V3") == 3.3
