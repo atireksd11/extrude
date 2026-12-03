@@ -5,12 +5,12 @@ inherits `DSNLEXER`. Its unquoted atom loop reads up to whitespace or a
 parenthesis. A semicolon is ordinary atom content even at the start of a
 token. The lexer recognizes a comment when `#` is the first non-blank
 character on a line and ignores the remainder of that line.
-[PCB parser, lines 60–65](https://github.com/KiCad/kicad-source-mirror/blob/5.1.12/pcbnew/pcb_parser.h#L60-L65)
-[PCB lexer generation, lines 553–565](https://github.com/KiCad/kicad-source-mirror/blob/5.1.12/common/CMakeLists.txt#L553-L565)
-[Generated lexer base class, lines 233–242](https://github.com/KiCad/kicad-source-mirror/blob/5.1.12/CMakeModules/TokenList2DsnLexer.cmake#L233-L242)
-[Separators, lines 446–475](https://github.com/KiCad/kicad-source-mirror/blob/5.1.12/common/dsnlexer.cpp#L446-L475)
-[Comment handling, lines 552–601](https://github.com/KiCad/kicad-source-mirror/blob/5.1.12/common/dsnlexer.cpp#L552-L601)
-[Atom loop, lines 779–798](https://github.com/KiCad/kicad-source-mirror/blob/5.1.12/common/dsnlexer.cpp#L779-L798)
+[PCB parser, line 120](https://github.com/KiCad/kicad-source-mirror/blob/5.1.12/pcbnew/pcb_parser.h#L120)
+[PCB lexer generation, lines 1052-1069](https://github.com/KiCad/kicad-source-mirror/blob/5.1.12/common/CMakeLists.txt#L1052-L1069)
+[Generated lexer base class, lines 229-242](https://github.com/KiCad/kicad-source-mirror/blob/5.1.12/CMakeModules/TokenList2DsnLexer.cmake#L229-L242)
+[Separators, lines 852-858](https://github.com/KiCad/kicad-source-mirror/blob/5.1.12/common/dsnlexer.cpp#L852-L858)
+[Comment handling, lines 1024-1065](https://github.com/KiCad/kicad-source-mirror/blob/5.1.12/common/dsnlexer.cpp#L1024-L1065)
+[Atom loop, lines 1410-1419](https://github.com/KiCad/kicad-source-mirror/blob/5.1.12/common/dsnlexer.cpp#L1410-L1419)
 
 The previous scanner rejected every unquoted semicolon, including the one
 joining the package name and datasheet URL in the U1 description on line
