@@ -225,8 +225,13 @@ def test_core_workspace_workers_and_restart(pilot, monkeypatch):
             break
         time.sleep(.05)
     assert audit.state == "partial", audit
-    assert {row.rule_id for row in audit.findings} == {"pcb.position_changed", "pcb.pad_disconnected", "firmware.constant_changed"}
-    assert all(row.status != "verified" for row in audit.findings)
+    assert {row.rule_id for row in audit.findings} == {
+        "pcb.position_changed", "pcb.pad_disconnected", "firmware.constant_changed",
+        "electrical.ground_plane",
+    }
+    assert {row.rule_id for row in audit.findings if row.status == "verified"} == {
+        "electrical.ground_plane",
+    }
     assert audit.findings[0].related[0].basis == "same_name"
     assert audit.findings[0].related[0].path == "electronics/main.kicad_sch"
     assert any(row.outcome == "unavailable" and row.domain == "firmware" for row in audit.coverage)

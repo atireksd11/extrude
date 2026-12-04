@@ -513,7 +513,8 @@ def test_model_paths_resolve_from_sibling_library_root(model, model_path, librar
         inventory.add(library_marker)
     findings, coverage = analyze({path: pcb}, inventory)
     assert not findings
-    assert not any(coverage_path == path for coverage_path, _, _ in coverage)
+    assert not any(coverage_path == path and family == "models"
+                   for coverage_path, family, _ in coverage)
 
 
 def test_colon_model_variable_must_be_at_start():
@@ -524,7 +525,8 @@ def test_colon_model_variable_must_be_at_start():
     assert len(findings) == 1
     assert findings[0]["rule_id"] == "electrical.models"
     assert f"does not resolve at pcb/{model}." in findings[0]["summary"]
-    assert not any(coverage_path == path for coverage_path, _, _ in coverage)
+    assert not any(coverage_path == path and family == "models"
+                   for coverage_path, family, _ in coverage)
 
 
 @pytest.mark.parametrize(
@@ -1871,6 +1873,89 @@ def test_ground_plane_unavailable_without_a_parsed_paired_board(board, detail):
     row, = [row for row in coverage if row[1] == "ground_plane"]
     assert row[2].startswith("Not checked:")
     assert detail in row[2]
+
+
+BOARD_ONLY_PCB = b'''(kicad_pcb (version 20260206)
+    (footprint "Test:R" (at 1 2) (layer "F.Cu")
+        (property "Reference" "R1") (pad "1" smd rect (net "GND"))))'''
+
+
+@pytest.mark.parametrize("native_schematic", [None, design([])], ids=["pcb-only", "empty-root"])
+def test_board_only_ground_plane(native_schematic):
+    files = {"board.kicad_pcb": BOARD_ONLY_PCB}
+    if native_schematic is not None:
+        files["board.kicad_sch"] = native_schematic
+
+    findings, coverage = analyze(files)
+
+    assert [row["rule_id"] for row in findings] == ["electrical.ground_plane"]
+    assert ("", "ground_plane",
+            "Copper zones: 0 on no copper layers (0 on GND); 0 zone forms, "
+            "0 skipped as unparseable; 0 parsed for board.kicad_pcb.") in coverage
+    assert ("board.kicad_pcb", "graph",
+            "Not checked: no native .kicad_sch schematic — legacy .sch unsupported; "
+            "schematic-side checks not run.") in coverage
+    assert ("board.kicad_pcb", "assembly",
+            "Not checked: no schematic parts — pin count, MPN↔footprint "
+            "and assembly comparison not run.") in coverage
+    assert not any(family == "firmware cross-check" for _, family, _ in coverage)
+
+
+def test_collect_board_only_preserves_single_legacy_schematic_row(monkeypatch):
+    from extrude import github_history
+    from extrude.electrical_reasoning import collect
+
+    monkeypatch.setattr(github_history, "inventory", lambda *args, **kwargs: {
+        "files": [
+            {"path": "board.sch", "type": "blob"},
+            {"path": "board.kicad_pcb", "type": "blob"},
+        ],
+        "next_offset": None,
+    })
+
+    def board_blob(repo, sha, path, *, max_bytes):
+        assert path == "board.kicad_pcb"
+        return BOARD_ONLY_PCB
+
+    monkeypatch.setattr(github_history, "regular_blob", board_blob)
+    findings, coverage = collect("test/board", "0" * 40)
+
+    assert [row["rule_id"] for row in findings] == ["electrical.ground_plane"]
+    legacy, = [row for row in coverage if row["path"] == "board.sch"]
+    assert legacy["detail"] == (
+        "Not checked: legacy schematic geometry is unsupported; use a native "
+        ".kicad_sch with embedded symbol definitions."
+    )
+    assert any(row["check"] == "Electrical ground_plane" and row["outcome"] == "ran"
+               for row in coverage)
+
+
+def test_board_only_skipped_when_native_root_has_parts():
+    files = {
+        "board.kicad_sch": design([resistor("R1", "1k", (0, 0), (20, 0))]),
+        "board.kicad_pcb": BOARD_ONLY_PCB,
+    }
+
+    findings, coverage = analyze(files)
+
+    assert [row["rule_id"] for row in findings] == ["electrical.ground_plane"]
+    assert ("board.kicad_pcb", "assembly",
+            "Compared paired schematic and PCB component inventories.") in coverage
+    assert not any("schematic-side checks not run" in detail or "no schematic parts" in detail
+                   for _, _, detail in coverage)
+    ground_plane, = [detail for _, family, detail in coverage if family == "ground_plane"]
+    assert "0 parsed for board.kicad_pcb." in ground_plane
+
+
+def test_board_only_unparseable_pcb():
+    findings, coverage = analyze({"board.kicad_pcb": b"invalid"})
+
+    assert findings == []
+    ground_plane, = [detail for _, family, detail in coverage if family == "ground_plane"]
+    assert ground_plane.startswith("Not checked: board.kicad_pcb could not be parsed:")
+    assert any(path == "board.kicad_pcb" and family == "clock"
+               and detail.startswith("Not checked: PCB footprint inventory could not be parsed:")
+               for path, family, detail in coverage)
 
 
 @pytest.mark.parametrize(("defining_path", "markers", "fires"), [
