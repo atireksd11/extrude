@@ -161,7 +161,10 @@ def _forms(text: str, root="kicad_pcb", *, recover_zone=False):
     quoted = escaped = False
     start = None
     pending_zone = None
+    comment_end = 0
     for index in range(header.end(), len(text)):
+        if index < comment_end:
+            continue
         char = text[index]
         if quoted:
             if escaped:
@@ -171,8 +174,14 @@ def _forms(text: str, root="kicad_pcb", *, recover_zone=False):
             elif char == '"':
                 quoted = False
             continue
-        if char == ";":
-            raise BoardParseError("Comments are not supported in KiCad boards.")
+        # KiCad 5 treats semicolons as atom content. A hash at the
+        # first non-blank position on a line starts a comment.
+        if char == "#":
+            line_start = text.rfind("\n", 0, index) + 1
+            if not text[line_start:index].strip(" \t\r"):
+                line_end = text.find("\n", index)
+                comment_end = len(text) if line_end == -1 else line_end
+                continue
         if depth == 0:
             if not char.isspace():
                 raise BoardParseError("Unexpected text after the KiCad board.")
