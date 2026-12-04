@@ -112,7 +112,7 @@ The same three pre-existing native KiCad failures occurred on all three heads. T
 
 | Measurement | #10 | #11 | Recorded reference |
 |---|---:|---:|---|
-| M1 robustness, successful 15-repo calls | 12/15 | 12/15 | #64 15/15, 0 crashes / 0 refusals on 16 audits |
+| M1 robustness, successful 15-repo calls | 11/15 repos (12/16 audits incl. Shashvat) | 11/15 repos (12/16 audits incl. Shashvat) | #64 15/15, 0 crashes / 0 refusals on 16 audits |
 | M2, Shashvat | 4/4 combined, 3/4 direct | 4/4 combined, 3/4 direct | 4 fixed items, including the pinned DRC group |
 | M3, DT3 checklist catches | 1/11 | 1/11 | Bar ≥6/11. #64 measured 10/11. |
 | M3, confirmed false-flag rows | 68 | 280 | #64 measured 2 false flags over its 15-repo run. Here the counts cover the 13 measurable targets, including Shashvat and Astra. |
