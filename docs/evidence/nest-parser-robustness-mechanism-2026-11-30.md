@@ -1,0 +1,9 @@
+# Nest parser robustness mechanism check
+
+The stop condition in `hidden_files/specs/2026-11-30-c2-m3-nest-parser-robustness.md` was reached during the pre-implementation check. The Extrude base was PR #54 head `a2a9f66e67aca65a5ceadc44184964d718d2ab2e`, confirmed by a fresh `git ls-remote`. The Nest checkout was pinned to `7094b18aac562fbd5d164eb156f45ce5035f65a7`, with `kicad-tools==0.27.0`.
+
+All 14 Nest sheets passed `Schematic(root)`. Embedded symbols resolved on 12 sheets. On both copies of `esp32p4.kicad_sch`, resolving placed U4 (`Espressif:ESP32-P4X`, unit 1) failed in `LibrarySymbol.from_sexp` → `SymbolPolyline.from_sexp` → `_validate_fill_type` with `ValueError: Invalid fill_type 'color'. Must be one of: ['background', 'none', 'outline']`. Both copies have the five matching fills at lines 1408, 1443, 1521, 1548, and 1573. The 7-sheet build and the 14-sheet build aborted with the corresponding unreadable-schematic error.
+
+Each raw definition contains 105 pin entries. The 96 in `ESP32-P4X_1_0` and the 9 in `ESP32-P4X_1_1` share unit index 1. The final suffix is the variant index. The placed U4 also declares all 105 pin entries. A diagnostic run replaced the five fills in memory with `(fill (type none))` and ran the pinned library resolver against each copy. It returned 105 pins classified as unit 1 on both copies, and the existing `p.unit in {0, sym.unit}` filter retained all 105.
+
+AC2 requires exactly 96 pins and exclusion of nine presumed unit-2 pins while preserving the existing unit filter. This census contradicts that requirement. The cohort survey, post-fix builds, reasoning report and adjudication, canonical audit comparison, easyduino retry, and Atlas suite were skipped at the stop gate. AC1's base reproduction is verified and its cohort survey remains incomplete. AC3 through AC7 remain unverified.
