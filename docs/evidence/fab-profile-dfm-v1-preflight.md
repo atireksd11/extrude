@@ -1,62 +1,108 @@
-## Stopped before implementation — AC2 blocked
+## Dec 4 cycle 3 relaunch stopped at the stock DRC baseline
 
-The spec requires KiCad to refill zones in the fab DRC command and emit the
-sentinel exactly once. Both conditions failed on the available Linux CLI:
+Four independently measured stock DRC counts differ from the expected
+counts in the previous preflight. Crkbd measured 128 vs 194, Lily58 483
+vs 434, DevKit 3 vs 27, and SSP 50 vs 142. The relaunch requires a stop
+on any difference. The remaining six loadable boards matched, including
+the one Olimex-POE unconnected item. The workspace ground-truth file at
+`hidden_files/fab-profile-dfm-ground-truth-2026-12-04.md` now records the
+measured counts and each load failure. Its fixed profile values, mutants,
+and guards are preserved.
 
-- KiCad CLI 9.0.2 returned exit 1 and `Unknown argument: --refill-zones`
-  for the required invocation. There was no JSON report.
-- A diagnostic run without that flag on a four-layer copy of the phase 2
-  clean fixture produced these results. The copy adds two inner layers to
-  the fixture. The original board stayed untouched.
+Fresh `git ls-remote` verified PR #64 at
+`abba769aedc583f2ed7b2594a55199b67df64dc6`. ADR 0027 is the highest at the
+verified revision; 0028 is the next free number (held for footprint v2 per
+the plan), so the fab ADR is 0029. Work ran directly in the published
+Extrude Cloud workspace on the existing PR #67 branch.
 
-| Diagnostic | Exit | Total DRC violations | Sentinel occurrences |
+## AC2 fixture recheck
+
+System Python imported KiCad 9.0.2's `pcbnew`. This binding exposes
+`ZONE_FILLER(board).Fill(board.Zones())` for the refill operation. The
+named `RefillAllZones()` method is absent. Fill and `SaveBoard` both
+returned true on the four-layer copy of the phase-2 clean fixture. This
+fixture contains zero zones. KiCad read the resulting saved copy and
+reported the same stock total as the original four-layer copy before save.
+
+| Fixture run | Exit | Total violations | Sentinel |
 | --- | ---: | ---: | ---: |
-| Stock rules | 5 | 3 | 0 |
-| Valid fab rules with the specified unconditional 100 mm clearance sentinel | 5 | 6 | 3 |
+| Stock, before refill | 5 | 3 | 0 |
+| Stock, after refill and save | 5 | 3 | 0 |
+| Valid fab rules after refill | 5 | 6 | 3 |
 | Same rules with an invalid constraint appended | 5 | 3 | 0 |
 
-The three stock violations also appeared in the valid run. The malformed
-rule dropped the sentinel with the same exit code as the other runs.
-An exact-once assertion would reject the valid rule file on this board.
-No production coverage row or fallback was implemented. The existing
-native harness directly invoked on the clean fixture returned
-`KiCad DRC JSON is invalid or lacks required check coverage` on this CLI.
+A direct subprocess ran `kicad-cli pcb drc --severity-all --format json
+--exit-code-violations` and parsed the JSON `violations` array. The
+sentinel appears by exact rule name in each matching clearance violation's
+`description`. Its three firings explain the entire increase on the clean
+fixture. The malformed file lost all sentinel firings with unchanged exit
+5. The existing native harness returned “KiCad DRC JSON is invalid or
+lacks required check coverage” and no rows. The 9.0.2 DRC JSON lacks
+`included_severities`, which the native parser requires. The verified
+base has no fab profile module or fab findings.
 
-## Stack and sources
+## Source recheck
 
-Fresh `git ls-remote` and GitHub PR metadata agreed that PR #64 points to
-`abba769aedc583f2ed7b2594a55199b67df64dc6` on `codex/board-only-audit-mode`.
-This differs from the supplied full SHA `abba769ead587f2d7f29a4551986b7fd64c6`.
-A fresh listing at the verified revision showed ADR 0027 as the highest
-number and 0029 available. The draft carries a preflight record only.
+The [JLCPCB rigid PCB capabilities page](https://jlcpcb.com/capabilities/Capabilities)
+was re-read December 4, 2026. Standard 1 oz trace and spacing match
+the expected 0.10 mm for 1–2 layers and 0.09 mm for multilayer. The
+standard 2-layer and multilayer via entry is 0.15 mm drill and 0.25 mm
+diameter, with 0.20 mm preferred. The PTH-only annular minima are 0.18 mm
+for 2-layer and 0.15 mm for multilayer. Standard PTH drill is 0.15 mm
+for both of those classes. NPTH minimum is 0.50 mm and routed/V-cut
+clearances are 0.20/0.40 mm. The page lists single-layer drilling
+separately at 0.30 mm, with an NPTH-only 0.30/0.50 mm entry. C4's
+conflicting design-guide/blog figures remain 0.127 mm trace/space and
+0.13 mm annular ring in ground truth. The capabilities page governs.
 
-- `hidden_files/specs/2026-12-03-fab-profile-dfm-v1.md`
-- `hidden_files/fab-profile-dfm-ground-truth-2026-12-04.md`
+## Stock DRC measurements
 
-Re-read JLCPCB's [Rigid PCB capabilities](https://jlcpcb.com/capabilities/Capabilities)
-on 2026-12-04. For the evaluated two-layer and multilayer standard service:
+KiCad CLI 9.0.2 ran the direct stock command above on each pinned
+board, with available original project and rules files. Counts are from
+the JSON arrays. Expected unconnected counts are one for Olimex-POE and
+zero for all other loadable boards. The five load gaps occurred without
+fab code. The CLI returned the same generic stderr on each of those
+KiCad 10-format inputs.
 
-- **C1.** Trace and space are 0.10 mm for two layers and 0.09 mm for
-  multilayer. The competing two-layer design-guide/blog value is 0.127 mm.
-- **C2.** Standard vias are 0.15 mm drill and 0.25 mm pad. The published
-  preferred drill is 0.20 mm, which the original spec expected as the
-  two-layer limit. The page lists single-layer fabrication separately as NPTH only.
-- **C3.** PTH pad absolute annular minima are 0.18 mm for two layers and
-  0.15 mm for multilayer, versus the spec's 0.125 and 0.10 mm. The
-  capability heading says ≥0.20 mm. Recommended values are 0.25 and
-  0.20 mm. Via capability is specified by drill and pad size.
-- **C4.** The design-guide/blog conflict recorded by ground truth is
-  0.127 mm trace/space and 0.13 mm annular ring. The capabilities page governs.
-- Standard PTH drill is 0.15 mm for both evaluated classes. NPTH drill is
-  0.50 mm. Copper edge clearance is 0.20 mm routed and 0.40 mm V-cut.
+| Pinned board | Expected violations | Measured violations | Measured unconnected | Stock CLI result |
+| --- | ---: | ---: | ---: | --- |
+| crkbd | 194 | 128 | 0 | Exit 5, report saved (count mismatch) |
+| lily58 | 434 | 483 | 0 | Exit 5, report saved (count mismatch) |
+| olimex-poe | 178 | 178 | 1 | Exit 5, report saved |
+| hackrf | 447 | 447 | 0 | Exit 5, report saved |
+| webcam | 140 | 140 | 0 | Exit 5, report saved |
+| devkit | 27 | 3 | 0 | Exit 5, report saved (count mismatch) |
+| esp32hat | — | — | — | Exit 3, stderr: `Failed to load board`. Board header: KiCad 10.0, format `20260206`. |
+| sofle | 506 | 506 | 0 | Exit 5, report saved |
+| evb | 321 | 321 | 0 | Exit 5, report saved |
+| sweep | 184 | 184 | 0 | Exit 5, report saved |
+| aura | — | — | — | Exit 3, stderr: `Failed to load board`. Board header: KiCad 10.0, format `20260206`. |
+| ssp | 142 | 50 | 0 | Exit 5, report saved (count mismatch) |
+| nest | — | — | — | Exit 3, stderr: `Failed to load board`. Board header: KiCad 10.0, format `20260206`. |
+| easyduino | — | — | — | Exit 3, stderr: `Failed to load board`. Board header: KiCad 10.0, format `20260206`. |
+| beatbox | — | — | — | Exit 3, stderr: `Failed to load board`. Board header: KiCad 10.0, format `20260206`. |
 
-## Baseline and remaining acceptance
+## Base Atlas and remaining acceptance
 
-Fifteen pinned boards were attempted before any implementation. Ten
-produced stock DRC reports. ESP32 HAT, Aura, Nest, Easyduino and BeatBox
-failed to load under KiCad 9.0.2. The workspace ground-truth file records
-each count or failure. The table below counts the JSON violations array
-separately from unconnected items.
+Base Atlas: **639 passed, 3 failed, 1 skipped, 284 deselected**. The
+three failures are in `tests/test_kicad_audit.py`:
+
+- `test_real_native_phase2_gate`
+- `test_native_hierarchical_sheet_evidence`
+- `test_native_workspace_api_gate`
+
+The stop occurred before production changes. Gerber parser evaluation,
+mutants and guards, the collector comparison with Shashvat and Astra,
+the Astra workspace gate, and implementation regression tests were
+skipped. There are no head-versus-base finding deltas to adjudicate.
+`RULE_VERSION` remains 9.
+
+Review the pinned baseline inputs and local KiCad setup for the four
+count mismatches before a further relaunch.
+
+## Previous preflight input pins
+
+These are the previous preflight's expected results and exact inputs.
 
 | Pinned target | Revision | Project/rules HTTP status | DRC violations | Unconnected items |
 | --- | --- | --- | ---: | ---: |
@@ -75,22 +121,3 @@ separately from unconnected items.
 | [nest](https://github.com/iMike78/nest-mini-drop-in-pcb/blob/7094b18aac562fbd5d164eb156f45ce5035f65a7/nest-mini-v2-drop-in-pcb.kicad_pcb) | 7094b18aac562fbd5d164eb156f45ce5035f65a7 | 200/200 | Unavailable | Unavailable |
 | [easyduino](https://github.com/Hanqaqa/Easyduino/blob/53b14b66d64f25c55f88971c1c1b51656126bd30/ESP32S3/Easyduino_ESP32S3.kicad_pcb) | 53b14b66d64f25c55f88971c1c1b51656126bd30 | 200/404 | Unavailable | Unavailable |
 | [beatbox](https://github.com/Open-BeatBox/Open-BeatBox_Hardware/blob/e6408ddbcf379562d4c9a3ac731f4e5beadb7dc5/electronics/BB_lighting_V1/BB_lighting_V1.kicad_pcb) | e6408ddbcf379562d4c9a3ac731f4e5beadb7dc5 | 200/404 | Unavailable | Unavailable |
-
-Base Atlas reported **639 passed, 3 failed, 1 skipped, 284 deselected**.
-The three pre-existing failures are in `tests/test_kicad_audit.py`:
-
-- `test_real_native_phase2_gate`
-- `test_native_hierarchical_sheet_evidence`
-- `test_native_workspace_api_gate`
-
-AC2 stopped implementation. AC1, AC4, AC5 and AC6 feature work and AC7
-production review remain pending. Gerber parser evaluation, the six
-mutants, the three guards, the 17-target collector comparison and the
-Astra workspace gate were not run. AC3 has no measured head-versus-base
-comparison or adjudicated count deltas. Its expectations remain that
-only `dfm.fab_profile` findings change, native ERC/DRC counts match,
-the score stays 10/11 and the 15-repo false-flag count stays two unless
-a new finding is adjudicated false. `RULE_VERSION` is 9.
-
-Review the sentinel's per-violation behavior with a CLI that supports
-the required refill operation before approving an exact-once contract.
