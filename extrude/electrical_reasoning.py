@@ -11,6 +11,9 @@ import json
 import posixpath
 import re
 from extrude.electrical_graph import Part, _is_dnp_value, build
+from extrude.footprint_land_patterns import (
+    geometry_checks, geometry_skip_reason, lookup_mpn, parse_package_name,
+)
 from extrude.workspace_checks import evidence
 
 FAMILIES = (
@@ -575,6 +578,71 @@ def _design_emitter(findings, coverage, seen):
     return emit
 
 
+def _footprint_geometry(footprint, part, board_path, emit, coverage):
+    reference = footprint.reference
+    if not reference:
+        return
+    board_only = part is None
+    if board_only:
+        part = Part(reference, footprint.library, "", footprint.library, board_path, {}, True, False)
+
+    def skip(reason):
+        coverage.append((board_path, "footprint", f"Not checked: {reference}: {reason}."))
+
+    package = parse_package_name(footprint.library)
+    match = lookup_mpn(part.properties)
+    pattern = package.pattern if package else None
+    mismatch = bool(match and pattern and pattern.checked_v1
+                    and not package.agrees_with(match[1]))
+    if pattern and not package.agrees_with(pattern) and not (match and match[1] == pattern):
+        pattern = None
+    if pattern is None or not pattern.checked_v1:
+        reason = "package absent from the calibrated table"
+        if package and package.token == "SOIC-8":
+            reason = "SOIC-8 calibration gate unmet on the pinned revisions"
+        elif pattern is not None:
+            reason = f"{pattern.package} has no calibration instance"
+        skip(reason)
+    elif pattern.chip_centre_band is not None and reference.upper().startswith("J"):
+        skip("jumper")
+    else:
+        reason = geometry_skip_reason(pattern, footprint.pad_geometry)
+        if reason:
+            skip(reason)
+        measurements = list(geometry_checks(pattern, footprint.pad_geometry))
+        if measurements:
+            details = "; ".join(f"{measured} vs {limit}" for measured, limit in measurements)
+            # A known MPN and a measured footprint can establish the same mismatch.
+            if mismatch:
+                mpn, expected, source = match
+                details += (f"; {mpn} requires {expected.package}, footprint name "
+                            f"declares {package.describe()} ({source})")
+                mismatch = False
+            emit(
+                "footprint", part,
+                f"{footprint.library} has {details} ({pattern.source}). "
+                f"Assign or correct the {pattern.package} land pattern.",
+                other=[(board_path, footprint.library)],
+            )
+    if mismatch:
+        mpn, expected, source = match
+        emit(
+            "footprint", part,
+            f"{mpn} requires {expected.package}, footprint name declares "
+            f"{package.describe()} ({source}). Assign the datasheet package.",
+            other=[(board_path, footprint.library)],
+        )
+    elif not board_only and match is None:
+        skip("MPN absent from the datasheet table")
+    elif match and package is None:
+        skip("footprint name could not be resolved for the MPN check")
+
+
+def _footprint_coverage(board_path, coverage):
+    coverage.append((board_path, "footprint",
+                     "Not checked: fine IPC pad dimensions and gaps, pin-1 and polarity, and BGA."))
+
+
 def _analyze_design(
     files, paths=None, inventory_complete=True, instance_paths=None, root_schematics=()
 ):
@@ -629,6 +697,7 @@ def _analyze_design(
             board_by_reference = {p.reference: p for p in board_footprints}
             board_references = set(board_by_reference)
             electrical_board_refs = {p.reference for p in board_footprints if p.pads}
+            _footprint_coverage(board_path, coverage)
         except ValueError as exc:
             coverage.extend(_board_parse_coverage(board_path, exc))
     if board_references is not None:
@@ -740,7 +809,9 @@ def _analyze_design(
         units = footprint_units.get(part.reference)
         if units and units[0] is part:
             footprint = board_by_reference[part.reference]
-            pad_count = len(footprint.pads)
+            _footprint_geometry(footprint, part, board_path, emit, coverage)
+            copper_numbers = footprint.copper_pad_numbers
+            pad_count = len(copper_numbers)
             parse_value = passive_value.get(_designator(part.reference)[:1])
             symbol_pins = [pin for unit in units for pin in unit.pins]
             if (
@@ -752,7 +823,7 @@ def _analyze_design(
             ):
                 unused = sorted(
                     number for number, nets in footprint.pads.items()
-                    if all(net is None for net in nets)
+                    if number in copper_numbers and all(net is None for net in nets)
                 )
                 if len(unused) >= 2:
                     numbers = ", ".join(unused)
@@ -780,7 +851,7 @@ def _analyze_design(
                     ):
                         connected.setdefault(pin.number, pin)
                 if len(connected) > pad_count:
-                    excess = [connected[number] for number in sorted(connected.keys() - footprint.pads)]
+                    excess = [connected[number] for number in sorted(connected.keys() - copper_numbers)]
                     missing = ", ".join(f"{pin.number} {pin.name}".strip() for pin in excess)
                     emit(
                         "footprint", part,
@@ -2085,9 +2156,11 @@ def analyze(files, paths=None):
 
             try:
                 board = parse_board(files[board_path])
-                # Footprint geometry checks will also run here once available.
                 emit = _design_emitter(findings, coverage, set())
                 _record_ground_plane(board, board_path, emit, coverage)
+                _footprint_coverage(board_path, coverage)
+                for footprint in board.footprints:
+                    _footprint_geometry(footprint, None, board_path, emit, coverage)
             except ValueError as exc:
                 coverage.extend(_board_parse_coverage(board_path, exc))
             coverage.extend([

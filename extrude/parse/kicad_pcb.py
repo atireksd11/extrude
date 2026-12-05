@@ -27,6 +27,17 @@ class UnnumberedPad:
 
 
 @dataclass(frozen=True)
+class Pad:
+    number: str
+    type: str
+    shape: str
+    position: tuple[float, float]
+    size: tuple[float, float] | None
+    drill: float | None
+    layers: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class Footprint:
     reference: str | None
     uuid: str | None
@@ -37,6 +48,11 @@ class Footprint:
     pads: dict[str, tuple[str | None, ...]]
     properties: tuple[tuple[str, str | None], ...] = ()
     unnumbered_pads: tuple[UnnumberedPad, ...] = ()
+    pad_geometry: tuple[Pad, ...] = ()
+
+    @property
+    def copper_pad_numbers(self) -> frozenset[str]:
+        return frozenset(pad.number for pad in self.pad_geometry)
 
 
 @dataclass(frozen=True)
@@ -116,6 +132,42 @@ def _reference(node: SExp) -> str | None:
     return None
 
 
+_COPPER_LAYERS = {"*.Cu", "F.Cu", "B.Cu"}
+
+
+def _pad_measurements(values):
+    try:
+        measures = tuple(float(_atom(value)) for value in values)
+    except (ValueError, OverflowError) as exc:
+        raise BoardParseError("A pad has malformed geometry.") from exc
+    if not all(map(isfinite, measures)):
+        raise BoardParseError("A pad has malformed geometry.")
+    return measures
+
+
+def _pad_geometry(node, number, layers, copper):
+    at = _field(node, "at")
+    size = _field(node, "size")
+    drill = _field(node, "drill")
+    if drill and drill[0] == "oval":
+        drill = drill[1:]
+    if ((at or copper) and len(at) not in {2, 3}
+            or (size or (copper and not drill)) and len(size) != 2
+            or len(drill) > 2):
+        raise BoardParseError("A pad has missing or malformed geometry.")
+    position = _pad_measurements(at)[:2]
+    dimensions = _pad_measurements(size) or None
+    holes = _pad_measurements(drill)
+    if not position:
+        return None
+    return Pad(number, _atom(node.get_value(1)), _atom(node.get_value(2)),
+               position, dimensions, holes[0] if holes else None, layers)
+
+
+def _pad_priority(pad: Pad):
+    return (pad.size[0] * pad.size[1] if pad.size else 0, pad.type == "smd")
+
+
 def _footprint(node: SExp, nets: dict[int, str]) -> Footprint:
     coords = _field(node, "at")
     layer = _string_field(node, "layer")
@@ -130,13 +182,20 @@ def _footprint(node: SExp, nets: dict[int, str]) -> Footprint:
         raise BoardParseError("A footprint has invalid placement coordinates.")
     pads = defaultdict(list)
     unnumbered_pads = []
+    copper_pads = {}
     for pad in _rows(node, "pad"):
         number = pad.get_value(0)
         if number is None:
             raise BoardParseError("A footprint contains a pad without a number field.")
         number = _atom(number)
+        layers = tuple(_atom(layer) for layer in _field(pad, "layers"))
+        copper = not _COPPER_LAYERS.isdisjoint(layers)
+        geometry = _pad_geometry(pad, number, layers, copper)
         if number:
             pads[number].append(_net(pad, nets))
+            if copper and (number not in copper_pads
+                           or _pad_priority(geometry) > _pad_priority(copper_pads[number])):
+                copper_pads[number] = geometry
         else:
             unnumbered_pads.append(UnnumberedPad(type=_atom(pad.get_value(1)), net=_net(pad, nets)))
     return Footprint(
@@ -149,6 +208,7 @@ def _footprint(node: SExp, nets: dict[int, str]) -> Footprint:
         + tuple(("Value", _fp_text(row)) for row in _rows(node, "fp_text")
                 if len(row.values) >= 2 and row.values[0] == "value"),
         unnumbered_pads=tuple(unnumbered_pads),
+        pad_geometry=tuple(copper_pads.values()),
     )
 
 

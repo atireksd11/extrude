@@ -168,3 +168,55 @@ def test_unbalanced_zone_preserves_following_indented_footprint_and_zone():
     assert [footprint.reference for footprint in board.footprints] == ["J1"]
     assert board.zones == (Zone("GND", ("F.Cu",), False),)
     assert board.zones_skipped == 1
+
+
+@pytest.mark.parametrize("form,version", [("module", 20171130), ("footprint", 20250114)])
+@pytest.mark.parametrize("count", [6, 33])
+def test_distinct_copper_pad_geometry(form, version, count):
+    copper = " ".join(
+        f'(pad "{i}" smd rect (at {i} 0 90) (size 0.7 0.25) (layers "F.Cu" "F.Paste"))'
+        for i in range(1, count)
+    )
+    extra = f'''
+        (pad "{count}" thru_hole circle (at 0 0) (size 0.5 0.5) (drill 0.3) (layers "*.Cu"))
+        (pad "{count}" thru_hole circle (at 0 0) (size 1.68 1.68) (drill 0.3) (layers "*.Cu"))
+        (pad "{count}" smd rect (at 0 0) (size 1.68 1.68) (layers "B.Cu"))
+        (pad "{count}" smd rect (at 0.2 0.2) (size 1.68 1.68) (layers "B.Cu"))
+        (pad "Paste" smd rect (at 1 1) (size 2 2) (layers "F.Paste"))
+        (pad "PAST" smd rect (at 1 1) (size 2 2) (layers "B.Paste"))
+        (pad "" np_thru_hole circle (at 1 1) (drill 0.8) (layers "*.Cu" "*.Mask"))
+    '''
+    data = f'(kicad_pcb (version {version}) ({form} Test (layer "F.Cu") (at 8 8 90) {copper} {extra}))'
+    footprint, = parse_board(data.encode()).footprints
+    assert footprint.copper_pad_numbers == {str(i) for i in range(1, count + 1)}
+    assert len(footprint.pads) == count + 2
+    assert len(footprint.pads[str(count)]) == 4
+    assert footprint.unnumbered_pads[0].type == "np_thru_hole"
+    first = footprint.pad_geometry[0]
+    assert first.position == (1.0, 0.0)
+    assert first.layers == ("F.Cu", "F.Paste")
+    exposed = footprint.pad_geometry[-1]
+    assert (exposed.type, exposed.position, exposed.size) == ("smd", (0, 0), (1.68, 1.68))
+
+
+def test_alphanumeric_copper_pad_labels_and_drill_without_size():
+    labels = ("A1", "3_1", "COM0", "SH1", "CH1", "MP")
+    pads = " ".join(
+        f'(pad "{label}" thru_hole circle (at {i} 0) (drill 0.3) (layers "*.Cu"))'
+        for i, label in enumerate(labels)
+    )
+    data = f'(kicad_pcb (version 20250114) (footprint Test (layer "F.Cu") (at 0 0) {pads}))'
+    footprint, = parse_board(data.encode()).footprints
+    assert footprint.copper_pad_numbers == set(labels)
+    assert all(pad.size is None and pad.drill == 0.3 for pad in footprint.pad_geometry)
+
+
+@pytest.mark.parametrize("geometry", [
+    "(size 1 1)", "(at 0 0)", "(at x 0) (size 1 1)", "(at 0 0) (size 1 x)",
+    "(at 0 0) (size 1 1) (drill x)", "(at 0 0 NaN) (size 1 1)",
+])
+def test_malformed_copper_pad_geometry_raises(geometry):
+    data = (f'(kicad_pcb (version 20250114) (footprint Test (layer "F.Cu") (at 0 0) '
+            f'(pad "1" smd rect {geometry} (layers "F.Cu"))))')
+    with pytest.raises(BoardParseError, match="pad has .*geometry"):
+        parse_board(data.encode())
