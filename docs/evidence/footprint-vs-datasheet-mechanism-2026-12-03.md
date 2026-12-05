@@ -68,3 +68,17 @@ footprint evidence, checklist score 10/11, two existing false flags, and
 The Atlas allowance for the three pre-existing native KiCad failures was not
 exercised. The recorded commands were the direct base parser/collector runs
 and the independent pad-row distance calculation.
+
+## Dec 4, 2026 — Cycle 3 addendum
+
+The footprint-vs-datasheet v2 implementation landed on PR #65 at
+`535b22d`. AC1 is met. The N6 calibration distinguishes duplicate copper
+rows at a shared centre from distinct centres used for the spacing check.
+The Dec 3 stop above records the original trial.
+
+Cycle 3 verified all seven acceptance criteria. The 15-repo measurement
+returned 10/11 and two existing false flags, with zero finding changes
+against PR #64 at `abba769`.
+
+[PR #65 implementation](https://github.com/atireksd11/extrude/pull/65)
+· [ADR 0028](../adr/0028-footprint-vs-datasheet-v2.md)
