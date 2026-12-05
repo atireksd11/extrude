@@ -264,3 +264,116 @@ def test_phase4_api_consent_and_no_automatic_model_call(project, monkeypatch):
     assert result["state"] == "complete" and len(calls) == 1
     assert result["sections"]["what_changed"][0]["evidence"]
     assert client.get(root.replace(project.repo_id, "0" * 32)).status_code == 404
+
+
+def test_read_literal_firmware_pin_bindings():
+    from extrude.parse.workspace_firmware import read_pin_bindings
+
+    issues = []
+    source = (
+        b"/* ESP32 NET (GPIO22, \x93)\n * SAM4S: PA1 */\n"
+        b"#define WIFI_NET_PIO PIOA\n#define WIFI_NET_PIN PIO_PA1\n"
+        b"/* ESP32 WS (GPIO23)\n * SAM4S: PB2 */\n#define WIFI_WS_PIN PIO_PA2\n"
+        b"/* ESP32 COMM (GPIO21)\n * SAM4S: PA0 */\n"
+        b"#define ESP_COMM_GPIO 22\n"
+    )
+    rows = read_pin_bindings(source, "conf_board.h", issues=issues)
+    assert len(rows) == 1
+    assert {k: rows[0][k] for k in ("role", "sam_pin", "gpio", "line", "path", "comment_gpio")} == {
+        "role": "NET", "sam_pin": "PA1", "gpio": 22, "line": 4,
+        "path": "conf_board.h", "comment_gpio": 22,
+    }
+    assert len(issues) == 2
+    assert "disagrees" in issues[0] and "COMM comment has no pin define" in issues[1]
+    assert read_pin_bindings(b"#define ESP_NET_GPIO 21\n", "wifi.h") == []
+    assert read_pin_bindings(b"/*\n#define FAKE_RESET_PIN PIO_PB0\n*/", "wifi.h") == []
+
+
+def test_compile_surface_counts_only_declaring_mreg_invocations():
+    from extrude.parse.workspace_firmware import read_compile_surface
+
+    declaring = b"""#define __MREG__(n,r,o,l) \\
+    const uint8_t n = r;
+__MREG__(CHIP_REG_CTRL, 2, 0, 4)
+__2PART__(CHIP_REG_OTHER)
+#include "irrelevant.h"
+"""
+    nondeclaring = declaring.replace(b"const uint8_t n = r;", b"int get_##n(void) { return r; }")
+    surface = read_compile_surface(declaring, "regs.def")
+    assert surface["defines"] == ["__MREG__"]
+    assert surface["mreg_declaring"]
+    assert surface["mreg_defines"] == ["CHIP_REG_CTRL"]
+    assert not surface["used_macros"]
+    assert not surface["includes"]
+    assert not surface["system_includes"]
+    for source in (nondeclaring, b"__MREG__(CHIP_REG_CTRL, 2, 0, 4)"):
+        result = read_compile_surface(source, "regs.def")
+        assert not result["mreg_declaring"]
+        assert not result["mreg_defines"]
+    definition_only = read_compile_surface(declaring.split(b"\n__MREG__")[0], "regs.def")
+    assert definition_only["mreg_declaring"]
+    assert not definition_only["mreg_defines"]
+    assert not read_compile_surface(declaring, "regs.c")["mreg_defines"]
+
+
+def test_compile_surface_distinguishes_guard_quotes_and_conditional_includes():
+    from extrude.parse.workspace_firmware import read_compile_surface
+
+    surface = read_compile_surface(b"""\xef\xbb\xbf#ifndef GUARD
+#define GUARD
+#include "always.h"
+#if OPTIONAL
+#include "sometimes.h"
+#include <driver/uart.h>
+#endif
+/* #include "comment.h" */
+typedef enum { RADIO_MODE_READY = FN(1, 2), RADIO_MODE_DONE } radio_mode;
+#endif
+""", "src/radio.h")
+    assert surface["includes"] == [("always.h", 3, False), ("sometimes.h", 5, True)]
+    assert surface["system_includes"] == [("driver/uart.h", 6, True)]
+    assert surface["enum_members"] == ["RADIO_MODE_READY", "RADIO_MODE_DONE"]
+    assert surface["typedef_names"] == ["radio_mode"]
+
+
+@pytest.mark.parametrize(("path", "expected"), [
+    ("esphome/core/hal.h", True),
+    ("project/esphome_util.h", False),
+    ("tools/sdmmc_cmd.h", True),
+    ("tools/my_sdmmc_cmd.h", False),
+    ("deps/catch.hpp", True),
+    ("unity.h", True),
+    ("catch2.hpp", False),
+    ("unity_config.h", False),
+])
+def test_firmware_framework_header_matches_directory_prefix_and_exact_name(path, expected):
+    from extrude.electrical_reasoning import _framework_header
+
+    assert _framework_header(path) is expected
+
+
+@pytest.mark.parametrize("path", [
+    "build/main.c", "fw/CMakeFiles/config.h", "fw/host.build/main.c", "fw/build/regs.def",
+])
+def test_compile_surface_excludes_generated_firmware(path):
+    from extrude.parse.workspace_firmware import read_compile_surface
+
+    surface = read_compile_surface(b"""#define CHIP_REG_PIN 1
+#define __MREG__(n,r,o,l) const uint8_t n = r;
+__MREG__(CHIP_REG_VALUE, 1, 0, 1)
+#include "missing.h"
+#include <stdlib.h>
+enum { CHIP_REG_ENUM };
+typedef int chip_reg_t;
+int x = CHIP_REG_USE;
+""", path)
+    assert surface.pop("is_generated")
+    assert not any(surface.values())
+
+
+def test_compile_surface_keeps_similarly_named_directories():
+    from extrude.parse.workspace_firmware import read_compile_surface
+
+    surface = read_compile_surface(b"#define CHIP_REG_PIN 1\n", "fw/rebuild/CMakeFiles-src/main.c")
+    assert not surface["is_generated"]
+    assert surface["defines"] == ["CHIP_REG_PIN"]
