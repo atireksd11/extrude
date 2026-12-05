@@ -1471,7 +1471,7 @@ def test_footprint_pin_count(case, expected):
     pads = []
     for number in range(1, numbered + 1):
         net = f' (net "NET{number}")' if number <= wired else ""
-        pads.append(f'(pad "{number}" smd rect{net})')
+        pads.append(f'(pad "{number}" smd rect (at {number} 0) (size 1 1) (layers "F.Cu"){net})')
     if case in {"zero-pads", "unnumbered"}:
         pads.extend(['(pad "" np_thru_hole circle)'] * 4)
     footprint = (

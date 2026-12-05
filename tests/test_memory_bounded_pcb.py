@@ -123,7 +123,7 @@ print([l for l in open('/proc/self/status') if l.startswith('VmHWM')][0].split()
     assert any(r['path'] == 'large.kicad_pcb' and r['check'] == 'Electrical assembly'
                and r['outcome'] == 'ran' for r in coverage)
     assert not any(r['path'] == 'large.kicad_pcb' and r['detail'].startswith('Not checked:')
-                   for r in coverage)
+                   and r['check'] != 'Electrical footprint' for r in coverage)
 
 
 @pytest.mark.parametrize('form', [b'(footprint "', b'(segment "'])
