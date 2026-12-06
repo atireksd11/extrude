@@ -36,12 +36,16 @@ _IN_PROGRESS = {"queued", "running"}
 # affects the hash. The workspace audit does not use extrude/checks.
 _CHECKER_ROOT = Path(__file__).resolve().parent.parent
 _CHECKER_FILES = (
+    "extrude/bom_lifecycle.py",
+    "extrude/bom_lifecycle_table.py",
     "extrude/electrical_graph.py",
     "extrude/electrical_reasoning.py",
     "extrude/kicad_audit.py",
     "extrude/kicad_snapshot.py",
+    "extrude/nexar_client.py",
     "extrude/parse/kicad_pcb.py",
     "extrude/parse/kicad_schematic.py",
+    "extrude/parse/workspace_bom.py",
     "extrude/pcb_review.py",
     "extrude/schematic_review.py",
     "extrude/workspace_audit.py",
@@ -153,6 +157,8 @@ def _audit_dir() -> Path:
 
 
 def _descriptor(repo_id: str, revision: str, base: str | None) -> Audit:
+    from extrude.nexar_client import configuration
+
     head, base = git.comparison_revisions(repo_id, revision, base)
     tools = {"kicad-tools": version("kicad-tools"), "kicad-cli": kicad_audit.tool_version(),
              "trimesh": version("trimesh"),
@@ -165,7 +171,7 @@ def _descriptor(repo_id: str, revision: str, base: str | None) -> Audit:
                      kicad_audit.AUDIT_SECONDS, kicad_audit.executable(),
                      kicad_snapshot.MAX_FILES, kicad_snapshot.MAX_TREE,
                      kicad_snapshot.MAX_FILE_BYTES, kicad_snapshot.MAX_BYTES,
-                     workspace_checks.limit_profile()])
+                     workspace_checks.limit_profile(), configuration()])
     code_version = _code_version()
     audit_id = _key([repo_id, head, base, SCHEMA_VERSION, RULE_VERSION, code_version, tools, settings])
     return Audit(id=audit_id, repo_id=repo_id, head_sha=head, base_sha=base,

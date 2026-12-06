@@ -10,6 +10,8 @@ import io
 import json
 import posixpath
 import re
+
+from extrude.bom_lifecycle import FAMILY as BOM_LIFECYCLE, analyze_bom, live_coverage
 from extrude.electrical_graph import Part, _is_dnp_value, build
 from extrude.footprint_land_patterns import (
     geometry_checks, geometry_skip_reason, lookup_mpn, parse_package_name,
@@ -644,7 +646,7 @@ def _footprint_coverage(board_path, coverage):
 
 
 def _analyze_design(
-    files, paths=None, inventory_complete=True, instance_paths=None, root_schematics=()
+    files, paths=None, inventory_complete=True, instance_paths=None, root_schematics=(), bom_mpns=None
 ):
     """Pure entry point used by production and pinned-repository evaluation."""
     paths = set(paths or files)
@@ -1398,6 +1400,7 @@ def _analyze_design(
              + ", ".join(f"{p.reference} pin {p.number} {p.name}" for p in terminals)
              + ". These inputs have no signal source. Connect a driver/master or document the external source.",
              loads, [(p.path, f"{p.reference} pin {p.number} {p.name}") for p in terminals])
+    bom_parts = {part.reference.upper(): part for part in g.parts}
     # BOM absence is only asserted for a recognized, explicit reference column.
     for path, data in files.items():
         if not _BOM_FILE.search(path):
@@ -1425,6 +1428,14 @@ def _analyze_design(
                      "is listed in the scoped BOM but has no footprint on the paired board — the listed component cannot be assembled. Reconcile the BOM and PCB.",
                      other=[(board_path, "footprint inventory: reference absent")])
         excluded_refs, consulted, notes = _exclusion_refs(files, path, assembly_refs)
+        if bom_mpns is not None:
+            bom_findings, bom_coverage, mpns = analyze_bom(
+                path, data, bom_parts, excluded_refs,
+                {"resistance": resistance, "capacitance": capacitance},
+            )
+            findings.extend(bom_findings)
+            coverage.extend(bom_coverage)
+            bom_mpns.update(mpns)
         coverage.extend((path, "assembly", note) for note in notes)
         suppressed = {source: set() for source in consulted}
         for part in g.parts:
@@ -2070,6 +2081,7 @@ def analyze(files, paths=None):
     roots = sorted(set(sheets) - childpaths)
     visited = set()
     has_schematic_parts = False
+    bom_mpns = set()
     for root in roots:
         selected = set()
         repeated = set()
@@ -2141,7 +2153,7 @@ def analyze(files, paths=None):
         try:
             f, c, has_parts = _analyze_design(
                 inputs, paths, inventory_complete=complete, instance_paths=instance_paths,
-                root_schematics=(root,),
+                root_schematics=(root,), bom_mpns=bom_mpns,
             )
         except (ValueError, OSError, RecursionError) as exc:
             coverage.append(_not_checked(root, "graph", exc))
@@ -2175,6 +2187,26 @@ def analyze(files, paths=None):
                     board_path, "firmware cross-check",
                     "Not checked: no schematic parts — firmware pin binding and UART cross-checks not run.",
                 ))
+    bom_paths = sorted(path for path in files if _BOM_FILE.search(path))
+    if not sheets and not any(path.endswith(".kicad_sch") for path in files):
+        for path in bom_paths:
+            try:
+                parsed = _reference_column_refs(files[path], path)
+            except csv.Error:
+                parsed = None
+            exclusions, _, _ = _exclusion_refs(files, path, parsed[0]) if parsed else ({}, {}, [])
+            bom_findings, bom_coverage, mpns = analyze_bom(
+                path, files[path], {}, exclusions, {"resistance": resistance, "capacitance": capacitance},
+            )
+            findings.extend(bom_findings)
+            coverage.extend(bom_coverage)
+            bom_mpns.update(mpns)
+    elif bom_paths:
+        checked = {path for path, family, _ in coverage if family == BOM_LIFECYCLE}
+        coverage.extend((path, BOM_LIFECYCLE, "Not checked: BOM scope could not be verified.")
+                        for path in bom_paths if path not in checked)
+    if bom_paths:
+        coverage.extend(live_coverage(bom_mpns))
     # Shared footprints can belong to any root. A paired board has a known root.
     board_roots = {root.removesuffix(".kicad_sch") + ".kicad_pcb": (root,) for root in roots}
     for path, data in files.items():
@@ -2277,9 +2309,10 @@ def collect(repo, sha):
     return findings, [
         dict(
             path=p,
-            domain="schematic",
-            check="Electrical " + f,
-            tool="offline net graph",
+            domain="bom" if f == BOM_LIFECYCLE else "schematic",
+            check=f if f == BOM_LIFECYCLE else "Electrical " + f,
+            tool=("Octopart" if "live enrichment" in d or d.startswith("Octopart enrichment")
+                  else "offline BOM" if f == BOM_LIFECYCLE else "offline net graph"),
             outcome="unavailable" if d.startswith("Not checked:") else "ran",
             detail=d,
         )

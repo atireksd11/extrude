@@ -1746,10 +1746,13 @@ def test_collect_reads_only_matching_exclusions_beside_a_bom(monkeypatch):
     findings, coverage = e.collect("owner/repo", "a" * 40)
     assert reads == ["board.kicad_sch", "fab/bom.csv", "fab/dnp.csv", "fab/hand-solder.csv"]
     assert not findings
-    assert [entry["detail"] for entry in coverage if entry["path"] == "fab/bom.csv"] == [
+    assert [entry["detail"] for entry in coverage
+            if entry["path"] == "fab/bom.csv" and entry["check"] == "Electrical assembly"] == [
         "exclusion list fab/hand-solder.csv unreadable or has no reference column — consulted for nothing",
         "assembly exclusions consulted: fab/dnp.csv (1 refs, 1 suppressed)",
     ]
+    assert [entry["outcome"] for entry in coverage
+            if entry["path"] == "fab/bom.csv" and entry["check"] == "bom.lifecycle"] == ["unavailable"]
 
 
 @pytest.mark.parametrize(("include", "declares", "fires"), [
