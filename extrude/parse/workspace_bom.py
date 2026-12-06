@@ -32,7 +32,7 @@ def references(value: str) -> tuple[str, ...] | None:
 def _csv_facts(data: bytes, delimiter=",") -> dict:
     if len(data) > MAX_BOM_BYTES:
         raise ValueError("BOM exceeds the 1 MiB analysis limit.")
-    stream = StringIO(data.decode("utf-8-sig"), newline="")
+    stream = StringIO(data.decode("utf-8-sig", errors="replace"), newline="")
     reader = csv.DictReader(stream, delimiter=delimiter, strict=True)
     columns = reader.fieldnames
     if not columns or len(columns) > MAX_COLUMNS or len(columns) != len(set(columns)) or any(not name or len(name) > 100 for name in columns):
@@ -95,8 +95,13 @@ def compare_csv(before: dict | None, after: dict | None) -> dict:
 
 
 def read_bom(data: bytes, mapping) -> dict:
-    raw = csv_facts(data, mapping.delimiter)
-    required = {mapping.reference_column, mapping.part_column, mapping.quantity_column}
+    return mapped_rows(csv_facts(data, mapping.delimiter), mapping)
+
+
+def mapped_rows(raw, mapping, *, include_fields=False):
+    required = {mapping.reference_column, mapping.part_column}
+    if mapping.quantity_column:
+        required.add(mapping.quantity_column)
     if mapping.dnp_column:
         required.add(mapping.dnp_column)
     if not required.issubset(raw["columns"]):
@@ -105,8 +110,11 @@ def read_bom(data: bytes, mapping) -> dict:
     for row in raw["rows"]:
         fields = row["fields"]
         refs = references(fields[mapping.reference_column])
-        qty = fields[mapping.quantity_column].strip()
-        quantity = int(qty) if re.fullmatch(r"\d{1,6}", qty) else None
+        if mapping.quantity_column:
+            qty = fields[mapping.quantity_column].strip()
+            quantity = int(qty) if re.fullmatch(r"\d{1,6}", qty) else None
+        else:
+            quantity = len(refs) if refs else None
         token = fields[mapping.dnp_column].strip().lower() if mapping.dnp_column else ""
         dnp = token in {"1", "yes", "true", "dnp", "dni", "not fitted", "exclude", "excluded"}
         unknown_dnp = token not in {"", "0", "no", "false", "fitted", "populate"} and not dnp
@@ -122,5 +130,8 @@ def read_bom(data: bytes, mapping) -> dict:
         seen.update(refs)
         if len(seen) > MAX_REFERENCES:
             raise ValueError("BOM exceeds the 10,000-reference analysis limit.")
-        result.append(dict(references=refs, part=part, quantity=quantity, dnp=dnp, line=row["line"]))
+        parsed = dict(references=refs, part=part, quantity=quantity, dnp=dnp, line=row["line"])
+        if include_fields:
+            parsed["fields"] = fields
+        result.append(parsed)
     return dict(columns=raw["columns"], rows=[r for r in result if not ambiguous.intersection(r["references"])], issues=issues)
